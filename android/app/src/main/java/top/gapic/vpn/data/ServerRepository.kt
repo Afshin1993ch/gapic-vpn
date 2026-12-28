@@ -2,10 +2,12 @@ package top.gapic.vpn.data
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.content.SharedPreferences
 import android.util.Base64
 import android.util.Log
 import com.google.gson.Gson
+import com.google.gson.JsonParser
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
@@ -23,7 +25,11 @@ import libv2ray.Libv2ray
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import top.gapic.vpn.BuildConfig
+import top.gapic.vpn.model.InstalledAppInfo
+import top.gapic.vpn.model.LiveTunnelCheckResult
+import top.gapic.vpn.model.PersonalSubInfo
 import top.gapic.vpn.model.PersonalUriParser
+import top.gapic.vpn.model.ProVpnSettings
 import top.gapic.vpn.model.ServerItem
 import top.gapic.vpn.model.ServersPayload
 import top.gapic.vpn.vpn.ConnectionStatus
@@ -47,8 +53,40 @@ object ServerRepository {
     private const val KEY_INTERVAL_MIN = "refresh_interval_min"
     private const val KEY_SELECTED_COUNTRY = "selected_country_code"
     private const val KEY_PERSONAL_SERVERS = "personal_servers_json"
+    private const val KEY_PERSONAL_SUB_INFO = "personal_sub_info_json"
     private const val KEY_TURBO_BRIDGE = "turbo_bridge_enabled"
+    private const val KEY_PRO_SETTINGS = "pro_vpn_settings_json"
     private const val CACHE_FILENAME = "servers_cache.json"
+
+    // Well-known Iranian apps automatically bypassed from VPN when "Bypass Iranian Apps" is ON
+    val IRANIAN_APP_PACKAGES = setOf(
+        "app.rbmain.a",                 // Rubika
+        "ir.nasim",                     // Bale
+        "ir.eitaa.messenger",           // Eitaa
+        "com.farsitel.bazaar",          // Cafe Bazaar
+        "ir.mservices.market",          // Myket
+        "cab.snapp.passenger",          // Snapp
+        "cab.snapp.driver",             // Snapp Driver
+        "ir.divar",                     // Divar
+        "com.digikala",                 // Digikala
+        "com.sibche.aspardproject.app", // Aparat
+        "com.aparat",                   // Aparat
+        "ir.mci.ecareapp",              // Hamrah-e Man (MCI)
+        "com.mtnirancell",              // MyIrancell
+        "com.samanpr.blu",              // Blu Bank
+        "com.pmb.mobile",               // Mellat Bank
+        "com.sadadpsp.eva",             // Iva / Melli
+        "com.parsian.mobilebank",       // Parsian Bank
+        "ir.tejaratbank.tata.mobile.android.tejarat", // Tejarat
+        "com.tosan.mobilebanking.banksepah",          // Sepah
+        "ir.resalat.mobilebank",        // Resalat
+        "com.asanpardakht.android",     // Asan Pardakht (733)
+        "com.my724.app",                // 724
+        "ir.nobitex.android",           // Nobitex
+        "ir.torob.android",             // Torob
+        "com.balad.app",                // Balad
+        "org.rajman.neshan.traffic.tehran.navigator"  // Neshan
+    )
 
     private val gson = Gson()
     private lateinit var appContext: Context
@@ -59,6 +97,12 @@ object ServerRepository {
 
     private val _personalServers = MutableStateFlow<List<ServerItem>>(emptyList())
     val personalServers: StateFlow<List<ServerItem>> = _personalServers.asStateFlow()
+
+    private val _personalSubInfo = MutableStateFlow<PersonalSubInfo?>(null)
+    val personalSubInfo: StateFlow<PersonalSubInfo?> = _personalSubInfo.asStateFlow()
+
+    private val _proSettings = MutableStateFlow(ProVpnSettings())
+    val proSettings: StateFlow<ProVpnSettings> = _proSettings.asStateFlow()
 
     private val _turboBridgeEnabled = MutableStateFlow(true)
     val turboBridgeEnabled: StateFlow<Boolean> = _turboBridgeEnabled.asStateFlow()
@@ -71,6 +115,9 @@ object ServerRepository {
 
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
+
+    private val _isRefreshingSub = MutableStateFlow(false)
+    val isRefreshingSub: StateFlow<Boolean> = _isRefreshingSub.asStateFlow()
 
     private val _isPinging = MutableStateFlow(false)
     val isPinging: StateFlow<Boolean> = _isPinging.asStateFlow()
@@ -87,8 +134,58 @@ object ServerRepository {
         prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         _selectedCountry.value = prefs.getString(KEY_SELECTED_COUNTRY, "AUTO") ?: "AUTO"
         _turboBridgeEnabled.value = prefs.getBoolean(KEY_TURBO_BRIDGE, true)
+        loadProSettings()
         loadCacheFromDisk()
         loadPersonalServers()
+        loadPersonalSubInfo()
+    }
+
+    private fun loadProSettings() {
+        try {
+            val raw = prefs.getString(KEY_PRO_SETTINGS, null) ?: return
+            val parsed = gson.fromJson(raw, ProVpnSettings::class.java)
+            if (parsed != null) _proSettings.value = parsed
+        } catch (_: Exception) {
+        }
+    }
+
+    fun updateProSettings(transform: (ProVpnSettings) -> ProVpnSettings) {
+        val updated = transform(_proSettings.value)
+        _proSettings.value = updated
+        prefs.edit().putString(KEY_PRO_SETTINGS, gson.toJson(updated)).apply()
+    }
+
+    fun getBypassedPackages(): Set<String> {
+        val s = _proSettings.value
+        val result = mutableSetOf<String>()
+        result.add(appContext.packageName)
+        if (s.bypassIranApps) {
+            result.addAll(IRANIAN_APP_PACKAGES)
+        }
+        result.addAll(s.customBypassPackages)
+        return result
+    }
+
+    fun listLaunchableApps(): List<InstalledAppInfo> {
+        return try {
+            val pm = appContext.packageManager
+            val intent = Intent(Intent.ACTION_MAIN).addCategory(Intent.CATEGORY_LAUNCHER)
+            val resolved = pm.queryIntentActivities(intent, 0)
+            resolved.mapNotNull { ri ->
+                val pkg = ri.activityInfo?.packageName ?: return@mapNotNull null
+                if (pkg == appContext.packageName) return@mapNotNull null
+                val label = ri.loadLabel(pm)?.toString()?.trim().orEmpty().ifBlank { pkg }
+                InstalledAppInfo(
+                    packageName = pkg,
+                    label = label,
+                    isIranianPreset = pkg in IRANIAN_APP_PACKAGES
+                )
+            }
+                .distinctBy { it.packageName }
+                .sortedWith(compareByDescending<InstalledAppInfo> { it.isIranianPreset }.thenBy { it.label.lowercase() })
+        } catch (_: Exception) {
+            emptyList()
+        }
     }
 
     fun setTurboBridgeEnabled(enabled: Boolean) {
@@ -101,10 +198,6 @@ object ServerRepository {
         return _turboBridgeEnabled.value && _personalServers.value.isNotEmpty()
     }
 
-    /**
-     * Picks the best personal server to act as the Turbo Relay Bridge for [targetServer].
-     * Enforces Xray's rule: never chain xtls-rprx-vision inside xtls-rprx-vision.
-     */
     fun pickCompatibleBridge(targetServer: ServerItem): ServerItem? {
         if (!isTurboBridgeActive() || targetServer.isPersonal) return null
         val personal = _personalServers.value
@@ -118,7 +211,6 @@ object ServerRepository {
                 when {
                     p != null && p > 0L -> p
                     p != null && p < 0L -> 999999L
-                    // Prefer fast TCP Reality over XHTTP/WS when compatible
                     srv.network == "tcp" -> 100L
                     srv.network == "xhttp" -> 200L
                     else -> 300L
@@ -127,11 +219,8 @@ object ServerRepository {
         )
 
         if (!targetHasVision) {
-            // Non-Vision target can ride on ANY bridge (including ultra-fast Finland-Main Vision!)
             return sortedPersonal.firstOrNull()
         }
-
-        // Vision target MUST ride on a non-Vision bridge (e.g. XHTTP or WS/CDN)
         return sortedPersonal.firstOrNull { !XrayConfigBuilder.hasVisionFlow(it) }
     }
 
@@ -209,17 +298,39 @@ object ServerRepository {
         }
     }
 
+    private fun loadPersonalSubInfo() {
+        try {
+            val raw = prefs.getString(KEY_PERSONAL_SUB_INFO, null) ?: return
+            _personalSubInfo.value = gson.fromJson(raw, PersonalSubInfo::class.java)
+        } catch (_: Exception) {
+        }
+    }
+
     private fun savePersonalServers(list: List<ServerItem>) {
         _personalServers.value = list
         prefs.edit().putString(KEY_PERSONAL_SERVERS, gson.toJson(list)).apply()
     }
 
-    /**
-     * Imports either:
-     *  - One or multiple direct URIs (vless://, trojan://, vmess://)
-     *  - OR an http(s):// subscription link (e.g. 3X-UI Europe-VIP subscription, including self-signed HTTPS!)
-     */
-    suspend fun importPersonalInput(rawInput: String, label: String? = null): Result<Int> = withContext(Dispatchers.IO) {
+    private fun savePersonalSubInfo(info: PersonalSubInfo?) {
+        _personalSubInfo.value = info
+        if (info == null) {
+            prefs.edit().remove(KEY_PERSONAL_SUB_INFO).apply()
+        } else {
+            prefs.edit().putString(KEY_PERSONAL_SUB_INFO, gson.toJson(info)).apply()
+        }
+    }
+
+    private data class SubFetchResponse(
+        val body: String,
+        val userinfoHeader: String?,
+        val profileTitleHeader: String?
+    )
+
+    suspend fun importPersonalInput(
+        rawInput: String,
+        label: String? = null,
+        replaceExistingFromSub: Boolean = false
+    ): Result<Int> = withContext(Dispatchers.IO) {
         val text = rawInput.trim()
         if (text.isBlank()) {
             return@withContext Result.failure(IllegalArgumentException("لینک سرور یا سابسکریپشن را وارد کنید"))
@@ -227,13 +338,14 @@ object ServerRepository {
 
         val uriRegex = Regex("""(?i)(?:vless|trojan|vmess)://[^\s<>\"'`]+""")
         val foundUris = mutableListOf<String>()
+        var subMeta: PersonalSubInfo? = null
 
         if (text.startsWith("http://", ignoreCase = true) || text.startsWith("https://", ignoreCase = true)) {
             try {
-                val body = fetchUserSubscription(text)
-                foundUris.addAll(uriRegex.findAll(body).map { it.value })
+                val res = fetchUserSubscription(text)
+                foundUris.addAll(uriRegex.findAll(res.body).map { it.value })
                 if (foundUris.isEmpty()) {
-                    val cleaned = body.replace(Regex("""\s+"""), "")
+                    val cleaned = res.body.replace(Regex("""\s+"""), "")
                     val decoded = try {
                         String(Base64.decode(cleaned, Base64.DEFAULT or Base64.URL_SAFE), Charsets.UTF_8)
                     } catch (_: Exception) {
@@ -241,6 +353,7 @@ object ServerRepository {
                     }
                     foundUris.addAll(uriRegex.findAll(decoded).map { it.value })
                 }
+                subMeta = parseSubscriptionHeaders(text, res.userinfoHeader, res.profileTitleHeader, label)
             } catch (e: Exception) {
                 return@withContext Result.failure(
                     IllegalArgumentException("خطا در دریافت لینک سابسکریپشن: ${e.message ?: "خطای شبکه"}")
@@ -265,15 +378,87 @@ object ServerRepository {
             )
         }
 
-        val existingUris = _personalServers.value.map { it.uri }.toSet()
-        val fresh = parsedItems.filterNot { it.uri in existingUris }
-        val updated = fresh + _personalServers.value
+        if (subMeta != null) {
+            savePersonalSubInfo(subMeta)
+        }
+
+        val updated = if (replaceExistingFromSub) {
+            parsedItems
+        } else {
+            val existingUris = _personalServers.value.map { it.uri }.toSet()
+            val fresh = parsedItems.filterNot { it.uri in existingUris }
+            fresh + _personalServers.value
+        }
         savePersonalServers(updated)
         Result.success(parsedItems.size)
     }
 
+    suspend fun refreshPersonalSubscription(): Boolean = withContext(Dispatchers.IO) {
+        val url = _personalSubInfo.value?.url?.takeIf { it.isNotBlank() } ?: return@withContext false
+        if (!_isRefreshingSub.compareAndSet(false, true)) return@withContext false
+        try {
+            val res = importPersonalInput(url, label = null, replaceExistingFromSub = true)
+            res.isSuccess
+        } finally {
+            _isRefreshingSub.value = false
+        }
+    }
+
+    private fun parseSubscriptionHeaders(
+        url: String,
+        userinfo: String?,
+        titleHeader: String?,
+        fallbackLabel: String?
+    ): PersonalSubInfo {
+        var up = 0L
+        var down = 0L
+        var total = 0L
+        var expire = 0L
+
+        if (!userinfo.isNullOrBlank()) {
+            userinfo.split(";").forEach { part ->
+                val kv = part.trim().split("=", limit = 2)
+                if (kv.size == 2) {
+                    val v = kv[1].trim().toLongOrNull() ?: 0L
+                    when (kv[0].trim().lowercase()) {
+                        "upload" -> up = v
+                        "download" -> down = v
+                        "total" -> total = v
+                        "expire" -> expire = v
+                    }
+                }
+            }
+        }
+
+        val decodedTitle = when {
+            !fallbackLabel.isNullOrBlank() -> fallbackLabel
+            titleHeader.isNullOrBlank() -> "اشتراک VIP"
+            titleHeader.startsWith("base64:", ignoreCase = true) -> {
+                try {
+                    String(
+                        Base64.decode(titleHeader.substringAfter(":").trim(), Base64.DEFAULT or Base64.URL_SAFE),
+                        Charsets.UTF_8
+                    ).trim().ifBlank { "اشتراک VIP" }
+                } catch (_: Exception) {
+                    "اشتراک VIP"
+                }
+            }
+            else -> titleHeader.trim()
+        }
+
+        return PersonalSubInfo(
+            url = url,
+            title = decodedTitle,
+            uploadBytes = up,
+            downloadBytes = down,
+            totalBytes = total,
+            expireEpoch = expire,
+            updatedEpoch = System.currentTimeMillis() / 1000L
+        )
+    }
+
     @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
-    private fun fetchUserSubscription(url: String): String {
+    private fun fetchUserSubscription(url: String): SubFetchResponse {
         val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
             override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
             override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
@@ -291,17 +476,97 @@ object ServerRepository {
 
         val req = Request.Builder()
             .url(url)
-            .header("User-Agent", "v2rayN/7.0")
+            .header("User-Agent", "Happ/3.0")
             .build()
         client.newCall(req).execute().use { resp ->
             if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
-            return resp.body?.string().orEmpty()
+            return SubFetchResponse(
+                body = resp.body?.string().orEmpty(),
+                userinfoHeader = resp.header("Subscription-Userinfo") ?: resp.header("subscription-userinfo"),
+                profileTitleHeader = resp.header("Profile-Title") ?: resp.header("profile-title")
+            )
         }
     }
 
     fun removePersonalServer(serverId: String) {
         val updated = _personalServers.value.filterNot { it.id == serverId }
         savePersonalServers(updated)
+        if (updated.isEmpty()) {
+            savePersonalSubInfo(null)
+        }
+    }
+
+    fun clearPersonalSubscription() {
+        savePersonalServers(emptyList())
+        savePersonalSubInfo(null)
+    }
+
+    /**
+     * Live real-world test THROUGH the currently active VPN SOCKS5 tunnel:
+     * Checks real Exit IP/Country + measures real 512 KB download speed (Mbps)!
+     */
+    suspend fun testActiveTunnelRealSpeedAndIp(): Result<LiveTunnelCheckResult> = withContext(Dispatchers.IO) {
+        if (VpnStateHolder.state.value.status != ConnectionStatus.CONNECTED) {
+            return@withContext Result.failure(IllegalStateException("ابتدا به VPN متصل شوید"))
+        }
+        try {
+            val client = OkHttpClient.Builder()
+                .proxy(Proxy(Proxy.Type.SOCKS, InetSocketAddress("127.0.0.1", XrayConfigBuilder.LOCAL_SOCKS_PORT)))
+                .connectTimeout(8, TimeUnit.SECONDS)
+                .readTimeout(10, TimeUnit.SECONDS)
+                .build()
+
+            // 1. Ping + Exit IP / Country
+            val tPing0 = System.currentTimeMillis()
+            val ipReq = Request.Builder()
+                .url("http://ip-api.com/json/?fields=countryCode,city,isp,query")
+                .header("User-Agent", "GapicVPN/3.0")
+                .build()
+            var cc = "XX"
+            var city = ""
+            var ip = ""
+            var isp = ""
+            var pingMs = 0L
+            client.newCall(ipReq).execute().use { resp ->
+                pingMs = (System.currentTimeMillis() - tPing0).coerceAtLeast(1L)
+                val body = resp.body?.string().orEmpty()
+                if (resp.isSuccessful && body.contains("{")) {
+                    val obj = JsonParser.parseString(body).asJsonObject
+                    cc = obj.get("countryCode")?.asString.orEmpty().ifBlank { "XX" }
+                    city = obj.get("city")?.asString.orEmpty()
+                    ip = obj.get("query")?.asString.orEmpty()
+                    isp = obj.get("isp")?.asString.orEmpty()
+                }
+            }
+
+            // 2. Real 512 KB download throughput measurement
+            val spdReq = Request.Builder()
+                .url("http://speed.cloudflare.com/__down?bytes=524288")
+                .header("User-Agent", "GapicVPN/3.0")
+                .build()
+            var speedMbps = 0.0
+            val tSpd0 = System.nanoTime()
+            client.newCall(spdReq).execute().use { resp ->
+                if (resp.isSuccessful) {
+                    val bytes = resp.body?.bytes()?.size ?: 0
+                    val dtSec = ((System.nanoTime() - tSpd0) / 1_000_000_000.0).coerceAtLeast(0.05)
+                    speedMbps = (bytes * 8.0) / dtSec / 1_000_000.0
+                }
+            }
+
+            Result.success(
+                LiveTunnelCheckResult(
+                    countryCode = cc,
+                    city = city,
+                    exitIp = ip,
+                    isp = isp,
+                    speedMbps = speedMbps,
+                    pingMs = pingMs
+                )
+            )
+        } catch (e: Exception) {
+            Result.failure(IllegalStateException("تست تونل ناموفق بود: ${e.message ?: "خطای شبکه"}"))
+        }
     }
 
     fun getCandidatesForSelection(selectionCode: String, excludeServerId: String? = null): List<ServerItem> {
@@ -322,9 +587,9 @@ object ServerRepository {
                 val bridgeBonus = if (turbo && !srv.isPersonal) {
                     val b = pickCompatibleBridge(srv)
                     when {
-                        b != null && b.network == "tcp" -> 1200.0  // Can ride on ultra-fast Finland-Main!
-                        b != null -> 600.0                         // Can ride on XHTTP/CDN bridge
-                        else -> -8000.0                            // Incompatible Vision-in-Vision
+                        b != null && b.network == "tcp" -> 1200.0
+                        b != null -> 600.0
+                        else -> -8000.0
                     }
                 } else {
                     0.0
@@ -352,7 +617,6 @@ object ServerRepository {
 
             val primary = getServersUrl()
             val urls = buildList {
-                // jsDelivr CDN (27ms in Iran!) + GitHub Raw
                 deriveFallbackUrls(primary).forEach { fb ->
                     if (fb !in this) add(fb)
                 }
@@ -384,7 +648,7 @@ object ServerRepository {
                         val req = Request.Builder()
                             .url(url)
                             .header("Cache-Control", "no-cache")
-                            .header("User-Agent", "GapicVPN-Android/2.0")
+                            .header("User-Agent", "GapicVPN-Android/3.0")
                             .build()
                         client.newCall(req).execute().use { resp ->
                             if (!resp.isSuccessful) {
@@ -531,7 +795,6 @@ object ServerRepository {
             if (personal.isEmpty() && publicServers.isEmpty()) return@withContext
 
             val sem = Semaphore(4)
-            // Always real-ping personal servers directly first so we know the fastest Turbo Bridge!
             if (personal.isNotEmpty()) {
                 coroutineScope {
                     personal.map { srv ->
@@ -543,7 +806,6 @@ object ServerRepository {
             }
 
             val toRealPing = if (isTurboBridgeActive()) {
-                // Turbo Bridge bypasses Iran IP blocks! Pick top bridge-compatible servers per country
                 val byCountry = publicServers.groupBy { it.countryCode }
                 buildList {
                     byCountry.values.forEach { list ->
@@ -556,7 +818,6 @@ object ServerRepository {
                     }
                 }
             } else {
-                // Direct Free Mode: Stage-1 fast TCP scan across all 100 servers on Iran ISP
                 val tcpOpen = scanTcpReachableServers(publicServers)
                 val byCountry = tcpOpen.groupBy { it.first.countryCode }
                 buildList {
@@ -587,10 +848,8 @@ object ServerRepository {
         if (candidates.isEmpty()) return@withContext null
 
         val probePool = if (isTurboBridgeActive() && candidates.none { it.isPersonal }) {
-            // In Turbo Bridge mode, filter to bridge-compatible servers (fast TCP bridge first!)
             candidates.filter { pickCompatibleBridge(it) != null }.take(maxCandidates)
         } else {
-            // Direct mode: fast Iran TCP scan first
             val tcpOpen = scanTcpReachableServers(candidates)
             if (tcpOpen.isNotEmpty()) {
                 tcpOpen.take(maxCandidates).map { it.first }

@@ -27,19 +27,24 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Apps
 import androidx.compose.material.icons.rounded.Bolt
 import androidx.compose.material.icons.rounded.CheckCircle
 import androidx.compose.material.icons.rounded.Close
@@ -47,13 +52,17 @@ import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.ExpandLess
 import androidx.compose.material.icons.rounded.ExpandMore
 import androidx.compose.material.icons.rounded.PowerSettingsNew
+import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Settings
+import androidx.compose.material.icons.rounded.Speed
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.Checkbox
+import androidx.compose.material3.CheckboxDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.FilterChipDefaults
@@ -98,6 +107,10 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import top.gapic.vpn.data.ServerRepository
 import top.gapic.vpn.model.CountrySummary
+import top.gapic.vpn.model.InstalledAppInfo
+import top.gapic.vpn.model.LiveTunnelCheckResult
+import top.gapic.vpn.model.PersonalSubInfo
+import top.gapic.vpn.model.ProVpnSettings
 import top.gapic.vpn.model.ServerItem
 import top.gapic.vpn.ui.theme.AccentAmber
 import top.gapic.vpn.ui.theme.AccentEmerald
@@ -114,13 +127,13 @@ import top.gapic.vpn.vpn.ConnectionStatus
 import top.gapic.vpn.vpn.VpnStateHolder
 import top.gapic.vpn.vpn.VpnTunnelService
 import top.gapic.vpn.vpn.XrayCoreEnv
-
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
 
     private var pendingCountryCode: String = "AUTO"
     private var pendingSpecificServer: ServerItem? = null
+    private var pendingExcludeServerId: String? = null
 
     private val vpnPermissionLauncher = registerForActivityResult(
         ActivityResultContracts.StartActivityForResult()
@@ -169,8 +182,6 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private var pendingExcludeServerId: String? = null
-
     private fun initiateConnection(
         countryCode: String,
         specificServer: ServerItem?,
@@ -199,10 +210,13 @@ private fun GapicVpnScreen(
     val vpnState by VpnStateHolder.state.collectAsStateWithLifecycle()
     val payload by ServerRepository.payload.collectAsStateWithLifecycle()
     val personalServers by ServerRepository.personalServers.collectAsStateWithLifecycle()
+    val personalSubInfo by ServerRepository.personalSubInfo.collectAsStateWithLifecycle()
+    val proSettings by ServerRepository.proSettings.collectAsStateWithLifecycle()
     val turboBridgeEnabled by ServerRepository.turboBridgeEnabled.collectAsStateWithLifecycle()
     val localPings by ServerRepository.localPings.collectAsStateWithLifecycle()
     val iranOpenIds by ServerRepository.iranOpenIds.collectAsStateWithLifecycle()
     val isRefreshing by ServerRepository.isRefreshing.collectAsStateWithLifecycle()
+    val isRefreshingSub by ServerRepository.isRefreshingSub.collectAsStateWithLifecycle()
     val isPinging by ServerRepository.isPinging.collectAsStateWithLifecycle()
     val lastSyncError by ServerRepository.lastSyncError.collectAsStateWithLifecycle()
     val selectedCountry by ServerRepository.selectedCountry.collectAsStateWithLifecycle()
@@ -210,13 +224,29 @@ private fun GapicVpnScreen(
     var expandedCountry by remember { mutableStateOf<String?>(null) }
     var showAddServerDialog by remember { mutableStateOf(false) }
     var showSettingsDialog by remember { mutableStateOf(false) }
+    var showAppBypassDialog by remember { mutableStateOf(false) }
     var elapsedSeconds by remember { mutableLongStateOf(0L) }
 
-    // Live foreground auto-refresh + automatic 2-stage Iran reachability scan on startup
+    var isTestingLiveSpeed by remember { mutableStateOf(false) }
+    var liveTestResult by remember { mutableStateOf<LiveTunnelCheckResult?>(null) }
+    var liveTestError by remember { mutableStateOf<String?>(null) }
+
+    // Reset live speed readout when disconnected or server changes
+    LaunchedEffect(vpnState.status, vpnState.activeServer?.id) {
+        if (vpnState.status != ConnectionStatus.CONNECTED) {
+            liveTestResult = null
+            liveTestError = null
+        }
+    }
+
+    // Live foreground auto-refresh + automatic initial scan
     LaunchedEffect(Unit) {
         var didInitialScan = false
         while (true) {
             ServerRepository.refreshServers()
+            if (ServerRepository.personalSubInfo.value != null) {
+                ServerRepository.refreshPersonalSubscription()
+            }
             if (!didInitialScan && VpnStateHolder.state.value.status == ConnectionStatus.DISCONNECTED) {
                 didInitialScan = true
                 ServerRepository.pingAllRepresentativeServers()
@@ -254,7 +284,6 @@ private fun GapicVpnScreen(
             )
         }
     }
-    // Sort countries so countries verified OPEN/FAST jump right to the top!
     val countries = remember(payload, localPings, iranOpenIds, serversByCountry, turboBridgeEnabled, personalServers) {
         val raw = payload?.countries.orEmpty()
         raw.sortedWith(
@@ -283,7 +312,12 @@ private fun GapicVpnScreen(
                     updatedEpoch = payload?.updatedEpoch ?: 0L,
                     isRefreshing = isRefreshing,
                     isPinging = isPinging,
-                    onRefresh = { scope.launch { ServerRepository.refreshServers() } },
+                    onRefresh = {
+                        scope.launch {
+                            ServerRepository.refreshServers()
+                            ServerRepository.refreshPersonalSubscription()
+                        }
+                    },
                     onPingTest = { scope.launch { ServerRepository.pingAllRepresentativeServers() } },
                     onAddPersonal = { showAddServerDialog = true },
                     onOpenSettings = { showSettingsDialog = true },
@@ -299,7 +333,7 @@ private fun GapicVpnScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .padding(innerPadding),
-            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 28.dp),
             verticalArrangement = Arrangement.spacedBy(12.dp)
         ) {
             // Hero connect/disconnect section
@@ -312,7 +346,12 @@ private fun GapicVpnScreen(
                     elapsedSeconds = elapsedSeconds,
                     uplinkBps = vpnState.uplinkBps,
                     downlinkBps = vpnState.downlinkBps,
+                    totalUpBytes = vpnState.totalUpBytes,
+                    totalDownBytes = vpnState.totalDownBytes,
                     selectedCountryLabel = resolveSelectionLabel(selectedCountry, countries, personalServers),
+                    isTestingLiveSpeed = isTestingLiveSpeed,
+                    liveTestResult = liveTestResult,
+                    liveTestError = liveTestError,
                     onPowerClick = {
                         when (vpnState.status) {
                             ConnectionStatus.DISCONNECTED -> onConnectRequested(selectedCountry, null, null)
@@ -321,11 +360,29 @@ private fun GapicVpnScreen(
                     },
                     onSwitchFasterClick = {
                         onConnectRequested(selectedCountry, null, vpnState.activeServer?.id)
+                    },
+                    onTestLiveTunnel = {
+                        scope.launch {
+                            isTestingLiveSpeed = true
+                            liveTestError = null
+                            val res = ServerRepository.testActiveTunnelRealSpeedAndIp()
+                            isTestingLiveSpeed = false
+                            res.onSuccess { liveTestResult = it }
+                            res.onFailure { liveTestError = it.message }
+                        }
                     }
                 )
             }
 
-            // Error banner (VPN error or sync error)
+            // Active PRO Protection Badges strip
+            item {
+                ProBadgesRow(
+                    settings = proSettings,
+                    onOpenSettings = { showSettingsDialog = true }
+                )
+            }
+
+            // Error banner
             val errMsg = vpnState.lastError ?: lastSyncError
             if (!errMsg.isNullOrBlank()) {
                 item {
@@ -339,7 +396,23 @@ private fun GapicVpnScreen(
                 }
             }
 
-            // Turbo Bridge card (boosts all 18 country flags through user's fast personal VPS!)
+            // VIP Subscription Quota Card (when personal subscription is imported!)
+            if (personalSubInfo != null) {
+                item {
+                    PersonalSubscriptionQuotaCard(
+                        subInfo = personalSubInfo!!,
+                        serverCount = personalServers.size,
+                        isRefreshing = isRefreshingSub,
+                        onRefresh = {
+                            scope.launch {
+                                ServerRepository.refreshPersonalSubscription()
+                            }
+                        }
+                    )
+                }
+            }
+
+            // Turbo Bridge card
             item {
                 TurboBridgeCard(
                     hasPersonalServer = personalServers.isNotEmpty(),
@@ -352,26 +425,13 @@ private fun GapicVpnScreen(
                 )
             }
 
-            // Auto Fastest option
-            item {
-                SectionTitle(title = "انتخاب موقعیت و سرور", trailing = if (isPinging) "در حال تست پینگ..." else null)
-                Spacer(modifier = Modifier.height(8.dp))
-                AutoFastestCard(
-                    isSelected = selectedCountry == "AUTO",
-                    totalServers = allServers.size,
-                    onClick = {
-                        ServerRepository.setSelectedCountry("AUTO")
-                        if (vpnState.status == ConnectionStatus.CONNECTED) {
-                            onConnectRequested("AUTO", null, null)
-                        }
-                    }
-                )
-            }
-
-            // Personal servers (if user imported any like Aeza Finland / Germany)
+            // Personal VIP servers (right at top when present!)
             if (personalServers.isNotEmpty()) {
                 item {
-                    SectionTitle(title = "سرورهای شخصی من", trailing = "${personalServers.size} سرور")
+                    SectionTitle(
+                        title = "سرورهای اختصاصی من (${personalServers.size} مسیر)",
+                        trailing = if (isPinging) "در حال تست پینگ..." else "اتصال مستقیم پرسرعت"
+                    )
                 }
                 items(personalServers, key = { it.id }) { srv ->
                     val ping = localPings[srv.id]
@@ -383,6 +443,30 @@ private fun GapicVpnScreen(
                         onDelete = { ServerRepository.removePersonalServer(srv.id) }
                     )
                 }
+            }
+
+            // Auto Fastest option
+            item {
+                SectionTitle(
+                    title = if (turboBridgeEnabled && personalServers.isNotEmpty()) {
+                        "تغییر کشور با پل توربو ⚡"
+                    } else {
+                        "انتخاب موقعیت و سرور"
+                    },
+                    trailing = if (isPinging) "در حال تست..." else null
+                )
+                Spacer(modifier = Modifier.height(8.dp))
+                AutoFastestCard(
+                    isSelected = selectedCountry == "AUTO",
+                    totalServers = allServers.size,
+                    isTurbo = turboBridgeEnabled && personalServers.isNotEmpty(),
+                    onClick = {
+                        ServerRepository.setSelectedCountry("AUTO")
+                        if (vpnState.status == ConnectionStatus.CONNECTED) {
+                            onConnectRequested("AUTO", null, null)
+                        }
+                    }
+                )
             }
 
             // Country list with flags
@@ -448,18 +532,17 @@ private fun GapicVpnScreen(
                 }
             }
 
-            // Subtle security reminder footer
             item {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "سرورهای عمومی هر چند دقیقه با تست سرعت (Mbps)، پینگ و تمیزی آی‌پی به‌روزرسانی می‌شوند. برای کارهای بانکی/صرافی از سرور شخصی خود استفاده کنید.",
+                    text = "گپیک VPN نسخه حرفه‌ای ۳.۰ · برای تغییر تنظیمات پس از ذخیره، یک‌بار اتصال را قطع و وصل کنید.",
                     color = TextSecondary.copy(alpha = 0.7f),
                     fontSize = 11.sp,
                     lineHeight = 18.sp,
                     textAlign = TextAlign.Center,
                     modifier = Modifier
                         .fillMaxWidth()
-                        .padding(horizontal = 8.dp, vertical = 12.dp)
+                        .padding(horizontal = 8.dp, vertical = 10.dp)
                 )
             }
         }
@@ -469,7 +552,7 @@ private fun GapicVpnScreen(
         AddPersonalServerDialog(
             onDismiss = { showAddServerDialog = false },
             onAddSuspend = { rawText, label ->
-                val res = ServerRepository.importPersonalInput(rawText, label)
+                val res = ServerRepository.importPersonalInput(rawText, label, replaceExistingFromSub = true)
                 if (res.isSuccess) {
                     showAddServerDialog = false
                     scope.launch { ServerRepository.pingAllRepresentativeServers() }
@@ -480,12 +563,18 @@ private fun GapicVpnScreen(
     }
 
     if (showSettingsDialog) {
-        SettingsDialog(
+        ProSettingsDialog(
             coreVersion = remember { XrayCoreEnv.getCoreVersion(context) },
+            settings = proSettings,
             currentUrl = ServerRepository.getServersUrl(),
             currentInterval = ServerRepository.getRefreshIntervalMinutes(),
+            onOpenAppBypass = {
+                showSettingsDialog = false
+                showAppBypassDialog = true
+            },
             onDismiss = { showSettingsDialog = false },
-            onSave = { newUrl, newInterval ->
+            onSave = { newSettings, newUrl, newInterval ->
+                ServerRepository.updateProSettings { newSettings }
                 if (newUrl.isNotBlank()) {
                     ServerRepository.setCustomServersUrl(newUrl)
                 }
@@ -493,6 +582,213 @@ private fun GapicVpnScreen(
                 showSettingsDialog = false
                 scope.launch { ServerRepository.refreshServers() }
             }
+        )
+    }
+
+    if (showAppBypassDialog) {
+        AppBypassPickerDialog(
+            initialSelected = proSettings.customBypassPackages,
+            bypassIranAppsEnabled = proSettings.bypassIranApps,
+            onDismiss = { showAppBypassDialog = false },
+            onSave = { newCustomSet ->
+                ServerRepository.updateProSettings { it.copy(customBypassPackages = newCustomSet) }
+                showAppBypassDialog = false
+            }
+        )
+    }
+}
+
+@Composable
+private fun PersonalSubscriptionQuotaCard(
+    subInfo: PersonalSubInfo,
+    serverCount: Int,
+    isRefreshing: Boolean,
+    onRefresh: () -> Unit
+) {
+    val pct = subInfo.progressFraction
+    val barColor = when {
+        pct >= 0.90f -> AccentRose
+        pct >= 0.75f -> AccentAmber
+        else -> AccentEmerald
+    }
+    val expireText = remember(subInfo.expireEpoch) {
+        if (subInfo.expireEpoch <= 0L) {
+            "نامحدود ∞"
+        } else {
+            val daysLeft = ((subInfo.expireEpoch - System.currentTimeMillis() / 1000L) / 86400L)
+            if (daysLeft > 0L) "$daysLeft روز مانده" else "منقضی‌شده"
+        }
+    }
+
+    Surface(
+        modifier = Modifier.fillMaxWidth(),
+        shape = RoundedCornerShape(18.dp),
+        color = SurfaceCard,
+        border = BorderStroke(1.dp, AccentIndigo.copy(alpha = 0.55f))
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 14.dp, vertical = 12.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(text = "💎", fontSize = 20.sp)
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Column {
+                        Text(
+                            text = subInfo.title,
+                            color = TextPrimary,
+                            fontSize = 15.sp,
+                            fontWeight = FontWeight.Bold
+                        )
+                        Text(
+                            text = "$serverCount مسیر اختصاصی · انقضا: $expireText",
+                            color = TextSecondary,
+                            fontSize = 11.sp
+                        )
+                    }
+                }
+                IconButton(
+                    onClick = onRefresh,
+                    enabled = !isRefreshing,
+                    modifier = Modifier.size(36.dp)
+                ) {
+                    if (isRefreshing) {
+                        CircularProgressIndicator(
+                            color = AccentEmerald,
+                            strokeWidth = 2.dp,
+                            modifier = Modifier.size(18.dp)
+                        )
+                    } else {
+                        Icon(
+                            imageVector = Icons.Rounded.Refresh,
+                            contentDescription = "به‌روزرسانی حجم",
+                            tint = AccentEmerald,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+                }
+            }
+
+            if (subInfo.totalBytes > 0L) {
+                Spacer(modifier = Modifier.height(10.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "مصرف‌شده: ${formatBytes(subInfo.usedBytes)} از ${formatBytes(subInfo.totalBytes)}",
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.SemiBold
+                    )
+                    Text(
+                        text = "باقی‌مانده: ${formatBytes(subInfo.remainingBytes)}",
+                        color = barColor,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(7.dp))
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(8.dp)
+                        .clip(RoundedCornerShape(6.dp))
+                        .background(BgMidnight)
+                ) {
+                    Box(
+                        modifier = Modifier
+                            .fillMaxHeight()
+                            .fillMaxWidth(pct.coerceAtLeast(0.02f))
+                            .clip(RoundedCornerShape(6.dp))
+                            .background(
+                                Brush.horizontalGradient(
+                                    listOf(barColor.copy(alpha = 0.75f), barColor)
+                                )
+                            )
+                    )
+                }
+
+                Spacer(modifier = Modifier.height(8.dp))
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = "↓ دانلود: ${formatBytes(subInfo.downloadBytes)}",
+                        color = TextSecondary,
+                        fontSize = 11.sp
+                    )
+                    Text(
+                        text = "↑ آپلود: ${formatBytes(subInfo.uploadBytes)}",
+                        color = TextSecondary,
+                        fontSize = 11.sp
+                    )
+                    Text(
+                        text = "${(pct * 100).toInt()}٪",
+                        color = TextSecondary,
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ProBadgesRow(
+    settings: ProVpnSettings,
+    onOpenSettings: () -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onOpenSettings() },
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        MiniFeatureBadge(
+            text = if (settings.blockQuic) "🎬 ضدتیک یوتیوب" else "QUIC باز",
+            active = settings.blockQuic,
+            modifier = Modifier.weight(1f)
+        )
+        MiniFeatureBadge(
+            text = if (settings.adBlockEnabled) "🛡️ تبلیغ‌شکن" else "تبلیغات باز",
+            active = settings.adBlockEnabled,
+            modifier = Modifier.weight(1f)
+        )
+        MiniFeatureBadge(
+            text = if (settings.bypassIranApps || settings.bypassIranDomains) "🇮🇷 ایران مستقیم" else "همه VPN",
+            active = settings.bypassIranApps || settings.bypassIranDomains,
+            modifier = Modifier.weight(1f)
+        )
+    }
+}
+
+@Composable
+private fun MiniFeatureBadge(text: String, active: Boolean, modifier: Modifier = Modifier) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(10.dp),
+        color = if (active) AccentEmerald.copy(alpha = 0.12f) else SurfaceCard,
+        border = BorderStroke(1.dp, if (active) AccentEmerald.copy(alpha = 0.4f) else BorderSubtle)
+    ) {
+        Text(
+            text = text,
+            color = if (active) AccentEmerald else TextSecondary,
+            fontSize = 10.sp,
+            fontWeight = FontWeight.SemiBold,
+            textAlign = TextAlign.Center,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.padding(horizontal = 6.dp, vertical = 6.dp)
         )
     }
 }
@@ -572,7 +868,7 @@ private fun TopHeaderBar(
             IconButton(onClick = onOpenSettings, modifier = Modifier.size(40.dp)) {
                 Icon(
                     imageVector = Icons.Rounded.Settings,
-                    contentDescription = "تنظیمات",
+                    contentDescription = "تنظیمات حرفه‌ای",
                     tint = TextSecondary
                 )
             }
@@ -589,9 +885,15 @@ private fun HeroConnectCard(
     elapsedSeconds: Long,
     uplinkBps: Long,
     downlinkBps: Long,
+    totalUpBytes: Long,
+    totalDownBytes: Long,
     selectedCountryLabel: String,
+    isTestingLiveSpeed: Boolean,
+    liveTestResult: LiveTunnelCheckResult?,
+    liveTestError: String?,
     onPowerClick: () -> Unit,
-    onSwitchFasterClick: () -> Unit
+    onSwitchFasterClick: () -> Unit,
+    onTestLiveTunnel: () -> Unit
 ) {
     val ringColor by animateColorAsState(
         targetValue = when (vpnStatus) {
@@ -623,17 +925,16 @@ private fun HeroConnectCard(
         Column(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(vertical = 24.dp, horizontal = 16.dp),
+                .padding(vertical = 20.dp, horizontal = 16.dp),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            // Giant circular power button with animated halo
             Box(
                 contentAlignment = Alignment.Center,
-                modifier = Modifier.size(180.dp)
+                modifier = Modifier.size(172.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(172.dp)
+                        .size(164.dp)
                         .scale(pulseScale)
                         .clip(CircleShape)
                         .background(
@@ -649,7 +950,7 @@ private fun HeroConnectCard(
                 Box(
                     contentAlignment = Alignment.Center,
                     modifier = Modifier
-                        .size(136.dp)
+                        .size(132.dp)
                         .clip(CircleShape)
                         .background(
                             Brush.verticalGradient(
@@ -674,7 +975,7 @@ private fun HeroConnectCard(
                                 imageVector = Icons.Rounded.PowerSettingsNew,
                                 contentDescription = "اتصال / قطع",
                                 tint = Color.White,
-                                modifier = Modifier.size(44.dp)
+                                modifier = Modifier.size(42.dp)
                             )
                         }
                         Spacer(modifier = Modifier.height(6.dp))
@@ -700,7 +1001,7 @@ private fun HeroConnectCard(
                 }
             }
 
-            Spacer(modifier = Modifier.height(14.dp))
+            Spacer(modifier = Modifier.height(12.dp))
 
             Text(
                 text = if (vpnStatus == ConnectionStatus.DISCONNECTED) {
@@ -721,38 +1022,114 @@ private fun HeroConnectCard(
                         .fillMaxWidth()
                         .clip(RoundedCornerShape(14.dp))
                         .background(SurfaceCardElevated)
-                        .padding(horizontal = 14.dp, vertical = 10.dp),
+                        .padding(horizontal = 10.dp, vertical = 10.dp),
                     horizontalArrangement = Arrangement.SpaceEvenly,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     StatBadge(label = "دانلود", value = "↓ ${formatSpeed(downlinkBps)}", color = AccentEmerald)
                     StatBadge(label = "آپلود", value = "↑ ${formatSpeed(uplinkBps)}", color = AccentIndigo)
+                    StatBadge(label = "مصرف نشست", value = formatBytes(totalDownBytes + totalUpBytes), color = TextPrimary)
                     StatBadge(
                         label = "پینگ",
                         value = activeRealPingMs?.let { "${it}ms" } ?: "فعال",
                         color = AccentAmber
                     )
                 }
+
+                // Live verified exit IP & speed readout
+                if (liveTestResult != null) {
+                    Spacer(modifier = Modifier.height(8.dp))
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = AccentEmerald.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, AccentEmerald.copy(alpha = 0.5f)),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.SpaceBetween
+                        ) {
+                            Text(
+                                text = "🌐 ${liveTestResult.countryCode} ${liveTestResult.city} (${liveTestResult.exitIp})",
+                                color = TextPrimary,
+                                fontSize = 11.sp,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Text(
+                                text = "⚡ ${String.format(Locale.US, "%.2f", liveTestResult.speedMbps)} Mbps",
+                                color = AccentEmerald,
+                                fontSize = 12.sp,
+                                fontWeight = FontWeight.Bold
+                            )
+                        }
+                    }
+                } else if (!liveTestError.isNullOrBlank()) {
+                    Spacer(modifier = Modifier.height(6.dp))
+                    Text(text = liveTestError, color = AccentRose, fontSize = 11.sp)
+                }
+
                 Spacer(modifier = Modifier.height(10.dp))
-                OutlinedButton(
-                    onClick = onSwitchFasterClick,
-                    border = BorderStroke(1.dp, AccentEmerald.copy(alpha = 0.55f)),
-                    shape = RoundedCornerShape(12.dp),
-                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    Icon(
-                        imageVector = Icons.Rounded.Bolt,
-                        contentDescription = null,
-                        tint = AccentEmerald,
-                        modifier = Modifier.size(16.dp)
-                    )
-                    Spacer(modifier = Modifier.width(6.dp))
-                    Text(
-                        text = "تعویض به سرور سریع‌تر بعدی",
-                        color = TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Medium
-                    )
+                    OutlinedButton(
+                        onClick = onTestLiveTunnel,
+                        enabled = !isTestingLiveSpeed,
+                        border = BorderStroke(1.dp, AccentIndigo.copy(alpha = 0.6f)),
+                        shape = RoundedCornerShape(12.dp),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                        modifier = Modifier.weight(1f)
+                    ) {
+                        if (isTestingLiveSpeed) {
+                            CircularProgressIndicator(
+                                color = AccentIndigo,
+                                strokeWidth = 2.dp,
+                                modifier = Modifier.size(14.dp)
+                            )
+                        } else {
+                            Icon(
+                                imageVector = Icons.Rounded.Speed,
+                                contentDescription = null,
+                                tint = AccentIndigo,
+                                modifier = Modifier.size(15.dp)
+                            )
+                        }
+                        Spacer(modifier = Modifier.width(5.dp))
+                        Text(
+                            text = if (isTestingLiveSpeed) "تست سرعت..." else "تست آی‌پی و سرعت",
+                            color = TextPrimary,
+                            fontSize = 11.sp,
+                            maxLines = 1
+                        )
+                    }
+
+                    if (!activeServer.isPersonal) {
+                        OutlinedButton(
+                            onClick = onSwitchFasterClick,
+                            border = BorderStroke(1.dp, AccentEmerald.copy(alpha = 0.55f)),
+                            shape = RoundedCornerShape(12.dp),
+                            contentPadding = PaddingValues(horizontal = 10.dp, vertical = 6.dp),
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Rounded.Bolt,
+                                contentDescription = null,
+                                tint = AccentEmerald,
+                                modifier = Modifier.size(15.dp)
+                            )
+                            Spacer(modifier = Modifier.width(5.dp))
+                            Text(
+                                text = "سرور سریع‌تر بعدی",
+                                color = TextPrimary,
+                                fontSize = 11.sp,
+                                maxLines = 1
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -762,9 +1139,9 @@ private fun HeroConnectCard(
 @Composable
 private fun StatBadge(label: String, value: String, color: Color) {
     Column(horizontalAlignment = Alignment.CenterHorizontally) {
-        Text(text = label, color = TextSecondary, fontSize = 11.sp)
+        Text(text = label, color = TextSecondary, fontSize = 10.sp)
         Spacer(modifier = Modifier.height(2.dp))
-        Text(text = value, color = color, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+        Text(text = value, color = color, fontSize = 12.sp, fontWeight = FontWeight.Bold)
     }
 }
 
@@ -799,7 +1176,7 @@ private fun TurboBridgeCard(
                 )
                 Text(
                     text = when {
-                        !hasPersonalServer -> "لینک فنلاند/آلمان خودت رو اضافه کن تا آمریکا و انگلیس بدون خفگی ایران باز بشن"
+                        !hasPersonalServer -> "لینک اشتراک فنلاند/آلمان خودت رو اضافه کن تا حجم مصرفی + ۱۸ کشور پرسرعت فعال بشه"
                         active -> "فعال — پرچم‌های آمریکا/انگلیس/هلند از روی سرور اختصاصی تو عبور می‌کنن"
                         else -> "خاموش — اتصال مستقیم به سرورهای رایگان عمومی"
                     },
@@ -833,6 +1210,7 @@ private fun TurboBridgeCard(
 private fun AutoFastestCard(
     isSelected: Boolean,
     totalServers: Int,
+    isTurbo: Boolean,
     onClick: () -> Unit
 ) {
     Surface(
@@ -860,7 +1238,11 @@ private fun AutoFastestCard(
                     fontWeight = FontWeight.Bold
                 )
                 Text(
-                    text = if (totalServers > 0) "تست واقعی از اینترنت شما و اتصال به بهترین سرور" else "در انتظار دریافت لیست سرورها",
+                    text = when {
+                        totalServers == 0 -> "در انتظار دریافت لیست سرورها"
+                        isTurbo -> "انتخاب بهترین کشور از روی پل توربوی اختصاصی"
+                        else -> "تست واقعی از اینترنت شما و اتصال به بهترین سرور"
+                    },
                     color = TextSecondary,
                     fontSize = 12.sp
                 )
@@ -1237,7 +1619,7 @@ private fun AddPersonalServerDialog(
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "می‌توانید لینک کامل سابسکریپشن (https://...) یا کانفیگ مستقیم (vless:// / trojan:// / vmess://) را اینجا Paste کنید:",
+                    text = "لینک کامل سابسکریپشن (https://... برای نمایش حجم و کل مسیرها) یا کانفیگ مستقیم (vless://) را وارد کنید:",
                     color = TextSecondary,
                     fontSize = 12.sp
                 )
@@ -1265,7 +1647,7 @@ private fun AddPersonalServerDialog(
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         CircularProgressIndicator(color = AccentEmerald, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
                         Spacer(modifier = Modifier.width(8.dp))
-                        Text(text = "در حال دریافت سرورها...", color = TextSecondary, fontSize = 12.sp)
+                        Text(text = "در حال دریافت سرورها و حجم اشتراک...", color = TextSecondary, fontSize = 12.sp)
                     }
                 }
                 if (!errorText.isNullOrBlank()) {
@@ -1301,13 +1683,16 @@ private fun AddPersonalServerDialog(
 }
 
 @Composable
-private fun SettingsDialog(
+private fun ProSettingsDialog(
     coreVersion: String,
+    settings: ProVpnSettings,
     currentUrl: String,
     currentInterval: Long,
+    onOpenAppBypass: () -> Unit,
     onDismiss: () -> Unit,
-    onSave: (url: String, intervalMinutes: Long) -> Unit
+    onSave: (ProVpnSettings, url: String, intervalMinutes: Long) -> Unit
 ) {
+    var draft by remember { mutableStateOf(settings) }
     var urlInput by remember { mutableStateOf(currentUrl) }
     var selectedInterval by remember { mutableLongStateOf(currentInterval) }
 
@@ -1316,26 +1701,106 @@ private fun SettingsDialog(
         containerColor = SurfaceCard,
         title = {
             Text(
-                text = "تنظیمات برنامه",
+                text = "تنظیمات حرفه‌ای شبکه",
                 color = TextPrimary,
                 fontWeight = FontWeight.Bold,
                 fontSize = 17.sp
             )
         },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 460.dp)
+                    .verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                SettingToggleRow(
+                    title = "بلاک QUIC (UDP 443)",
+                    subtitle = "جلوگیری از گیر کردن یوتیوب و اینستاگرام روی UDP",
+                    checked = draft.blockQuic,
+                    onCheckedChange = { draft = draft.copy(blockQuic = it) }
+                )
+                SettingToggleRow(
+                    title = "تبلیغ‌شکن داخلی (AdBlock)",
+                    subtitle = "حذف تبلیغات و ردیاب‌ها در کل گوشی بدون اپ اضافه",
+                    checked = draft.adBlockEnabled,
+                    onCheckedChange = { draft = draft.copy(adBlockEnabled = it) }
+                )
+                SettingToggleRow(
+                    title = "عبور مستقیم اپ‌های ایرانی",
+                    subtitle = "اسنپ، دیجی‌کالا، روبیکا، بله، ایتا، نوبیتکس و بانک‌ها بدون VPN",
+                    checked = draft.bypassIranApps,
+                    onCheckedChange = { draft = draft.copy(bypassIranApps = it) }
+                )
+                SettingToggleRow(
+                    title = "عبور مستقیم سایت‌های .ir",
+                    subtitle = "باز شدن سریع سایت‌های داخلی بدون افت سرعت",
+                    checked = draft.bypassIranDomains,
+                    onCheckedChange = { draft = draft.copy(bypassIranDomains = it) }
+                )
+                SettingToggleRow(
+                    title = "بازیابی خودکار بعد از تماس تلفنی",
+                    subtitle = "وصل شدن مجدد تونل پس از قطع تماس یا تغییر وای‌فای/دیتا",
+                    checked = draft.autoCallRecovery,
+                    onCheckedChange = { draft = draft.copy(autoCallRecovery = it) }
+                )
+                SettingToggleRow(
+                    title = "تکه‌تکه‌سازی TLS (Fragment)",
+                    subtitle = "فقط برای مسیرهای CDN/WS در شرایط فیلترینگ شدید",
+                    checked = draft.tlsFragmentForCdn,
+                    onCheckedChange = { draft = draft.copy(tlsFragmentForCdn = it) }
+                )
+
+                OutlinedButton(
+                    onClick = onOpenAppBypass,
+                    border = BorderStroke(1.dp, AccentIndigo.copy(alpha = 0.6f)),
+                    shape = RoundedCornerShape(12.dp),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Icon(Icons.Rounded.Apps, contentDescription = null, tint = AccentIndigo, modifier = Modifier.size(18.dp))
+                    Spacer(modifier = Modifier.width(8.dp))
+                    Text(
+                        text = "انتخاب دستی اپ‌های بدون VPN (${draft.customBypassPackages.size})",
+                        color = TextPrimary,
+                        fontSize = 12.sp
+                    )
+                }
+
+                HorizontalDivider(color = BorderSubtle)
+
                 Text(
-                    text = "بازه به‌روزرسانی خودکار لیست سرورها:",
+                    text = "سرور DNS اختصاصی:",
                     color = TextPrimary,
-                    fontSize = 13.sp,
+                    fontSize = 12.sp,
                     fontWeight = FontWeight.SemiBold
                 )
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                    listOf("CLOUDFLARE" to "1.1.1.1", "GOOGLE" to "8.8.8.8", "ADGUARD" to "AdGuard").forEach { (id, label) ->
+                        FilterChip(
+                            selected = draft.dnsPreset == id,
+                            onClick = { draft = draft.copy(dnsPreset = id) },
+                            label = { Text(label, fontSize = 11.sp) },
+                            colors = FilterChipDefaults.filterChipColors(
+                                selectedContainerColor = AccentEmerald.copy(alpha = 0.25f),
+                                selectedLabelColor = AccentEmerald
+                            )
+                        )
+                    }
+                }
+
+                Text(
+                    text = "بازه آپدیت خودکار لیست کشورها:",
+                    color = TextPrimary,
+                    fontSize = 12.sp,
+                    fontWeight = FontWeight.SemiBold
+                )
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                     listOf(5L to "۵ دقیقه", 15L to "۱۵ دقیقه", 30L to "۳۰ دقیقه").forEach { (mins, label) ->
                         FilterChip(
                             selected = selectedInterval == mins,
                             onClick = { selectedInterval = mins },
-                            label = { Text(label, fontSize = 12.sp) },
+                            label = { Text(label, fontSize = 11.sp) },
                             colors = FilterChipDefaults.filterChipColors(
                                 selectedContainerColor = AccentEmerald.copy(alpha = 0.25f),
                                 selectedLabelColor = AccentEmerald
@@ -1353,7 +1818,7 @@ private fun SettingsDialog(
                 )
 
                 Text(
-                    text = "هسته VPN: $coreVersion",
+                    text = "هسته VPN: $coreVersion · نسخه برنامه ۳.۰.۰",
                     color = TextSecondary,
                     fontSize = 11.sp
                 )
@@ -1361,14 +1826,157 @@ private fun SettingsDialog(
         },
         confirmButton = {
             Button(
-                onClick = { onSave(urlInput, selectedInterval) },
+                onClick = { onSave(draft, urlInput, selectedInterval) },
+                colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald)
+            ) {
+                Text("ذخیره تنظیمات", fontWeight = FontWeight.Bold)
+            }
+        },
+        dismissButton = {
+            OutlinedButton(onClick = onDismiss) {
+                Text("بستن", color = TextSecondary)
+            }
+        }
+    )
+}
+
+@Composable
+private fun SettingToggleRow(
+    title: String,
+    subtitle: String,
+    checked: Boolean,
+    onCheckedChange: (Boolean) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { onCheckedChange(!checked) }
+            .padding(vertical = 2.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        Column(modifier = Modifier.weight(1f)) {
+            Text(text = title, color = TextPrimary, fontSize = 13.sp, fontWeight = FontWeight.SemiBold)
+            Text(text = subtitle, color = TextSecondary, fontSize = 10.sp, lineHeight = 14.sp)
+        }
+        Spacer(modifier = Modifier.width(8.dp))
+        Switch(
+            checked = checked,
+            onCheckedChange = onCheckedChange,
+            colors = SwitchDefaults.colors(
+                checkedThumbColor = Color.White,
+                checkedTrackColor = AccentEmerald
+            )
+        )
+    }
+}
+
+@Composable
+private fun AppBypassPickerDialog(
+    initialSelected: Set<String>,
+    bypassIranAppsEnabled: Boolean,
+    onDismiss: () -> Unit,
+    onSave: (Set<String>) -> Unit
+) {
+    val allApps = remember { ServerRepository.listLaunchableApps() }
+    var search by remember { mutableStateOf("") }
+    var selected by remember { mutableStateOf(initialSelected) }
+
+    val filtered = remember(allApps, search) {
+        if (search.isBlank()) allApps
+        else allApps.filter {
+            it.label.contains(search, ignoreCase = true) ||
+                it.packageName.contains(search, ignoreCase = true)
+        }
+    }
+
+    AlertDialog(
+        onDismissRequest = onDismiss,
+        containerColor = SurfaceCard,
+        title = {
+            Text(
+                text = "اپ‌های مستثنا از VPN",
+                color = TextPrimary,
+                fontWeight = FontWeight.Bold,
+                fontSize = 16.sp
+            )
+        },
+        text = {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(max = 420.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                OutlinedTextField(
+                    value = search,
+                    onValueChange = { search = it },
+                    label = { Text("جستجوی نام برنامه...") },
+                    singleLine = true,
+                    modifier = Modifier.fillMaxWidth()
+                )
+                LazyColumn(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .weight(1f, fill = false)
+                        .heightIn(max = 320.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    items(filtered, key = { it.packageName }) { app: InstalledAppInfo ->
+                        val isPreset = bypassIranAppsEnabled && app.isIranianPreset
+                        val isChecked = isPreset || app.packageName in selected
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .clip(RoundedCornerShape(8.dp))
+                                .clickable(enabled = !isPreset) {
+                                    selected = if (app.packageName in selected) {
+                                        selected - app.packageName
+                                    } else {
+                                        selected + app.packageName
+                                    }
+                                }
+                                .padding(horizontal = 6.dp, vertical = 4.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Checkbox(
+                                checked = isChecked,
+                                enabled = !isPreset,
+                                onCheckedChange = { checked ->
+                                    selected = if (checked) selected + app.packageName else selected - app.packageName
+                                },
+                                colors = CheckboxDefaults.colors(checkedColor = AccentEmerald)
+                            )
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(
+                                    text = app.label,
+                                    color = TextPrimary,
+                                    fontSize = 13.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                                Text(
+                                    text = if (isPreset) "اپ ایرانی (خودکار بدون VPN)" else app.packageName,
+                                    color = if (isPreset) AccentEmerald else TextSecondary,
+                                    fontSize = 10.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+        },
+        confirmButton = {
+            Button(
+                onClick = { onSave(selected) },
                 colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald)
             ) {
                 Text("ذخیره", fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
-            OutlinedButton(onClick = onDismiss) {
+            TextButton(onClick = onDismiss) {
                 Text("بستن", color = TextSecondary)
             }
         }
@@ -1381,7 +1989,7 @@ private fun resolveSelectionLabel(
     personal: List<ServerItem>
 ): String {
     if (code == "AUTO") return "🚀 سریع‌ترین خودکار"
-    if (code == "CUSTOM") return "⭐ سرور شخصی (${personal.size})"
+    if (code == "CUSTOM") return "⭐ سرور اختصاصی (${personal.size})"
     val found = countries.firstOrNull { it.code.equals(code, ignoreCase = true) }
     return if (found != null) "${found.flag} ${found.nameFa}" else code
 }
@@ -1398,6 +2006,16 @@ private fun formatSpeed(bytesPerSec: Long): String {
         bytesPerSec >= 1_048_576 -> String.format(Locale.US, "%.1f MB/s", bytesPerSec / 1_048_576.0)
         bytesPerSec >= 1_024 -> String.format(Locale.US, "%.0f KB/s", bytesPerSec / 1_024.0)
         else -> "$bytesPerSec B/s"
+    }
+}
+
+private fun formatBytes(bytes: Long): String {
+    val safe = bytes.coerceAtLeast(0L)
+    return when {
+        safe >= 1_073_741_824L -> String.format(Locale.US, "%.2f GB", safe / 1_073_741_824.0)
+        safe >= 1_048_576L -> String.format(Locale.US, "%.1f MB", safe / 1_048_576.0)
+        safe >= 1_024L -> String.format(Locale.US, "%.0f KB", safe / 1_024.0)
+        else -> "$safe B"
     }
 }
 

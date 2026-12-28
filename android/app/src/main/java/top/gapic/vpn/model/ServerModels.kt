@@ -56,6 +56,46 @@ data class ServerItem(
     @SerializedName("is_personal") val isPersonal: Boolean = false
 )
 
+data class PersonalSubInfo(
+    @SerializedName("url") val url: String = "",
+    @SerializedName("title") val title: String = "اشتراک اختصاصی",
+    @SerializedName("upload_bytes") val uploadBytes: Long = 0L,
+    @SerializedName("download_bytes") val downloadBytes: Long = 0L,
+    @SerializedName("total_bytes") val totalBytes: Long = 0L,
+    @SerializedName("expire_epoch") val expireEpoch: Long = 0L,
+    @SerializedName("updated_epoch") val updatedEpoch: Long = 0L
+) {
+    val usedBytes: Long get() = (uploadBytes + downloadBytes).coerceAtLeast(0L)
+    val remainingBytes: Long get() = if (totalBytes > 0L) (totalBytes - usedBytes).coerceAtLeast(0L) else 0L
+    val progressFraction: Float get() = if (totalBytes > 0L) (usedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
+data class ProVpnSettings(
+    val blockQuic: Boolean = true,
+    val bypassIranDomains: Boolean = true,
+    val bypassIranApps: Boolean = true,
+    val adBlockEnabled: Boolean = true,
+    val autoCallRecovery: Boolean = true,
+    val tlsFragmentForCdn: Boolean = false,
+    val dnsPreset: String = "CLOUDFLARE", // CLOUDFLARE | GOOGLE | ADGUARD | QUAD9
+    val customBypassPackages: Set<String> = emptySet()
+)
+
+data class LiveTunnelCheckResult(
+    val countryCode: String,
+    val city: String,
+    val exitIp: String,
+    val isp: String,
+    val speedMbps: Double,
+    val pingMs: Long
+)
+
+data class InstalledAppInfo(
+    val packageName: String,
+    val label: String,
+    val isIranianPreset: Boolean
+)
+
 sealed class SelectionTarget {
     data object AutoFastest : SelectionTarget()
     data class Country(val code: String, val nameFa: String, val flag: String) : SelectionTarget()

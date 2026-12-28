@@ -3,6 +3,7 @@ package top.gapic.vpn.vpn
 import com.google.gson.Gson
 import com.google.gson.JsonArray
 import com.google.gson.JsonObject
+import top.gapic.vpn.model.ProVpnSettings
 import top.gapic.vpn.model.ServerItem
 import java.net.Inet4Address
 import java.net.InetAddress
@@ -53,10 +54,6 @@ object XrayConfigBuilder {
         return copy
     }
 
-    /**
-     * Lightweight config for Libv2ray.measureOutboundDelay().
-     * Supports BOTH direct probes and chained Turbo Bridge probes (Phone -> Bridge -> Target).
-     */
     fun buildDelayProbeConfig(
         server: ServerItem,
         resolvedIps: List<String> = emptyList(),
@@ -97,18 +94,12 @@ object XrayConfigBuilder {
         return gson.toJson(root)
     }
 
-    /**
-     * Full Android Xray 26.12.22 native TUN config:
-     * - Optional Turbo Bridge chaining (dialerProxy -> personal fast VPS)
-     * - Blocks UDP 443 (QUIC) so YouTube/Instagram/Chrome immediately use fast TCP
-     * - Fast cached DNS (UDP 1.1.1.1 + TCP 8.8.8.8 fallback)
-     * - Direct bypass for .ir domains & top Iranian services
-     */
     fun buildFullTunnelConfig(
         server: ServerItem,
         resolvedIps: List<String>,
         bridgeServer: ServerItem? = null,
-        bridgeResolvedIps: List<String> = emptyList()
+        bridgeResolvedIps: List<String> = emptyList(),
+        proSettings: ProVpnSettings = ProVpnSettings()
     ): String {
         val root = JsonObject()
 
@@ -144,14 +135,21 @@ object XrayConfigBuilder {
             hosts.add(bridgeServer.host, arr)
         }
 
+        val (dnsPrimary, dnsFallback) = when (proSettings.dnsPreset) {
+            "GOOGLE" -> "8.8.8.8" to "tcp://1.1.1.1"
+            "ADGUARD" -> "94.140.14.14" to "tcp://94.140.15.15"
+            "QUAD9" -> "9.9.9.9" to "tcp://1.1.1.1"
+            else -> "1.1.1.1" to "tcp://8.8.8.8"
+        }
+
         val dnsObj = JsonObject().apply {
             addProperty("queryStrategy", "UseIPv4")
             if (hosts.size() > 0) {
                 add("hosts", hosts)
             }
             add("servers", JsonArray().apply {
-                add("1.1.1.1")
-                add("tcp://8.8.8.8")
+                add(dnsPrimary)
+                add(dnsFallback)
             })
         }
         root.add("dns", dnsObj)
@@ -191,12 +189,21 @@ object XrayConfigBuilder {
         }
         root.add("inbounds", inbounds)
 
+        // Apply TLS Fragment ONLY when enabled and outer leg is non-Reality TLS (e.g. WS+TLS CDN)
+        val outerServer = bridgeServer ?: server
+        val applyFragment = proSettings.tlsFragmentForCdn &&
+            outerServer.security.equals("tls", ignoreCase = true) &&
+            outerServer.network.equals("ws", ignoreCase = true)
+
         val outbounds = JsonArray().apply {
             if (bridgeServer != null) {
                 add(cloneOutbound(server, "proxy", dialerProxyTag = "bridge"))
-                add(cloneOutbound(bridgeServer, "bridge"))
+                add(cloneOutbound(bridgeServer, "bridge", dialerProxyTag = if (applyFragment) "fragment" else null))
             } else {
-                add(cloneOutbound(server, "proxy"))
+                add(cloneOutbound(server, "proxy", dialerProxyTag = if (applyFragment) "fragment" else null))
+            }
+            if (applyFragment) {
+                add(buildFragmentOutbound())
             }
             add(buildDirectOutbound())
             add(buildBlockOutbound())
@@ -215,40 +222,64 @@ object XrayConfigBuilder {
                 addProperty("port", 53)
                 addProperty("outboundTag", "dns-out")
             })
-            // 2. Block UDP 443 (QUIC) — forces YouTube/Instagram/Chrome onto fast TCP immediately!
-            add(JsonObject().apply {
-                addProperty("type", "field")
-                addProperty("network", "udp")
-                addProperty("port", 443)
-                addProperty("outboundTag", "block")
-            })
+            // 2. Block UDP 443 (QUIC) so YouTube/Instagram/Chrome switch immediately to fast TCP
+            if (proSettings.blockQuic) {
+                add(JsonObject().apply {
+                    addProperty("type", "field")
+                    addProperty("network", "udp")
+                    addProperty("port", 443)
+                    addProperty("outboundTag", "block")
+                })
+            }
             // 3. Block BitTorrent
             add(JsonObject().apply {
                 addProperty("type", "field")
                 add("protocol", JsonArray().apply { add("bittorrent") })
                 addProperty("outboundTag", "block")
             })
-            // 4. Bypass Iranian domestic sites & apps directly for zero latency
-            add(JsonObject().apply {
-                addProperty("type", "field")
-                add("domain", JsonArray().apply {
-                    add("regexp:\\.ir$")
-                    add("domain:aparat.com")
-                    add("domain:digikala.com")
-                    add("domain:bale.ai")
-                    add("domain:eitaa.com")
-                    add("domain:filimo.com")
-                    add("domain:torob.com")
-                    add("domain:namava.ir")
-                    add("domain:shaparak.ir")
-                    add("domain:nobitex.ir")
-                    add("domain:rubika.ir")
-                    add("domain:snapp.ir")
-                    add("domain:divar.ir")
+            // 4. Built-in Ad & Tracker Blocker
+            if (proSettings.adBlockEnabled) {
+                add(JsonObject().apply {
+                    addProperty("type", "field")
+                    add("domain", JsonArray().apply {
+                        add("domain:doubleclick.net")
+                        add("domain:googlesyndication.com")
+                        add("domain:googleadservices.com")
+                        add("domain:adservice.google.com")
+                        add("domain:app-measurement.com")
+                        add("domain:taboola.com")
+                        add("domain:outbrain.com")
+                        add("domain:adnxs.com")
+                        add("domain:unityads.unity3d.com")
+                        add("domain:applovin.com")
+                        add("domain:vungle.com")
+                        add("domain:criteo.com")
+                        add("domain:scorecardresearch.com")
+                        add("domain:yektanet.com")
+                        add("domain:tapsell.ir")
+                        add("domain:adivery.com")
+                    })
+                    addProperty("outboundTag", "block")
                 })
-                addProperty("outboundTag", "direct")
-            })
-            // 5. Local LAN bypass
+            }
+            // 5. Bypass Iranian domestic sites & services directly
+            if (proSettings.bypassIranDomains) {
+                add(JsonObject().apply {
+                    addProperty("type", "field")
+                    add("domain", JsonArray().apply {
+                        add("regexp:\\.ir$")
+                        add("domain:aparat.com")
+                        add("domain:digikala.com")
+                        add("domain:bale.ai")
+                        add("domain:eitaa.com")
+                        add("domain:filimo.com")
+                        add("domain:torob.com")
+                        add("domain:gapic.top")
+                    })
+                    addProperty("outboundTag", "direct")
+                })
+            }
+            // 6. Local LAN bypass
             add(JsonObject().apply {
                 addProperty("type", "field")
                 add("ip", JsonArray().apply {
@@ -259,7 +290,7 @@ object XrayConfigBuilder {
                 })
                 addProperty("outboundTag", "direct")
             })
-            // 6. All remaining traffic goes through VPN proxy
+            // 7. All remaining traffic goes through VPN proxy
             add(JsonObject().apply {
                 addProperty("type", "field")
                 addProperty("network", "tcp,udp")
@@ -272,6 +303,25 @@ object XrayConfigBuilder {
         })
 
         return gson.toJson(root)
+    }
+
+    private fun buildFragmentOutbound(): JsonObject {
+        return JsonObject().apply {
+            addProperty("tag", "fragment")
+            addProperty("protocol", "freedom")
+            add("settings", JsonObject().apply {
+                add("fragment", JsonObject().apply {
+                    addProperty("packets", "tlshello")
+                    addProperty("length", "10-20")
+                    addProperty("interval", "10-20")
+                })
+            })
+            add("streamSettings", JsonObject().apply {
+                add("sockopt", JsonObject().apply {
+                    addProperty("tcpNoDelay", true)
+                })
+            })
+        }
     }
 
     private fun buildDirectOutbound(): JsonObject {

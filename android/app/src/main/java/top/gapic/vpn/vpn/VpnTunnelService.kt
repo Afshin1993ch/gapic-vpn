@@ -14,6 +14,7 @@ import android.net.NetworkRequest
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
+import android.util.Log
 import androidx.core.app.NotificationCompat
 import com.google.gson.Gson
 import kotlinx.coroutines.CoroutineScope
@@ -85,6 +86,11 @@ class VpnTunnelService : VpnService() {
     private var statsJob: Job? = null
     private var autoSyncJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
+    private var activeServerRef: ServerItem? = null
+    private var activeBridgeRef: ServerItem? = null
+    private var lastNetworkHandle: Long? = null
+    @Volatile
+    private var isHotReloading = false
 
     private val coreCallback = object : CoreCallbackHandler {
         override fun onEmitStatus(p0: Long, p1: String?): Long = 0L
@@ -171,25 +177,42 @@ class VpnTunnelService : VpnService() {
                 return
             }
             val bridgeServer = if (!server.isPersonal) ServerRepository.pickCompatibleBridge(server) else null
+            val proSettings = ServerRepository.proSettings.value
             val modeLabel = if (bridgeServer != null) " (پل توربو ⚡)" else ""
             VpnStateHolder.setConnecting("راه‌اندازی تونل امن ${server.flag} ${server.name}$modeLabel...", server)
 
             // Resolve BOTH server & bridge domains BEFORE opening TUN so Xray connects directly without DNS deadlock
             val resolvedIps = XrayConfigBuilder.resolveHostIps(server.host)
             val bridgeIps = bridgeServer?.let { XrayConfigBuilder.resolveHostIps(it.host) }.orEmpty()
-            val configJson = XrayConfigBuilder.buildFullTunnelConfig(server, resolvedIps, bridgeServer, bridgeIps)
+            val configJson = XrayConfigBuilder.buildFullTunnelConfig(
+                server = server,
+                resolvedIps = resolvedIps,
+                bridgeServer = bridgeServer,
+                bridgeResolvedIps = bridgeIps,
+                proSettings = proSettings
+            )
+
+            val (vpnDns1, vpnDns2) = when (proSettings.dnsPreset) {
+                "GOOGLE" -> "8.8.8.8" to "8.8.4.4"
+                "ADGUARD" -> "94.140.14.14" to "94.140.15.15"
+                "QUAD9" -> "9.9.9.9" to "149.112.112.112"
+                else -> "1.1.1.1" to "1.0.0.1"
+            }
 
             val vpnBuilder = Builder()
                 .setSession("${server.flag} ${server.name}")
                 .setMtu(1500)
                 .addAddress("10.10.10.1", 30)
                 .addRoute("0.0.0.0", 0)
-                .addDnsServer("1.1.1.1")
-                .addDnsServer("8.8.8.8")
+                .addDnsServer(vpnDns1)
+                .addDnsServer(vpnDns2)
 
-            try {
-                vpnBuilder.addDisallowedApplication(packageName)
-            } catch (_: Exception) {
+            // Per-app split tunneling: exclude GapicVPN itself + Iranian apps + user-selected bypass apps
+            ServerRepository.getBypassedPackages().forEach { pkg ->
+                try {
+                    vpnBuilder.addDisallowedApplication(pkg)
+                } catch (_: Exception) {
+                }
             }
 
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.Q) {
@@ -212,6 +235,9 @@ class VpnTunnelService : VpnService() {
                 return
             }
 
+            activeServerRef = server
+            activeBridgeRef = bridgeServer
+            lastNetworkHandle = null
             registerNetworkHandoverCallback()
             val displayServer = if (bridgeServer != null) {
                 server.copy(name = "${server.name} · پل توربو ⚡")
@@ -219,6 +245,7 @@ class VpnTunnelService : VpnService() {
                 server
             }
             VpnStateHolder.setConnected(displayServer, measuredPing)
+            GapicTileService.requestUpdate(this)
             updateNotification(
                 "متصل · ${displayServer.flag} ${displayServer.name}",
                 "${server.protoLabel}${measuredPing?.let { " · ${it}ms" } ?: ""}"
@@ -283,6 +310,16 @@ class VpnTunnelService : VpnService() {
                         setUnderlyingNetworks(arrayOf(network))
                     } catch (_: Exception) {
                     }
+                    val handle = network.networkHandle
+                    val prev = lastNetworkHandle
+                    lastNetworkHandle = handle
+                    // Recover automatically after phone calls or Wi-Fi <-> 4.5G handover!
+                    if (prev != null && prev != handle && ServerRepository.proSettings.value.autoCallRecovery) {
+                        serviceScope.launch {
+                            delay(1500L)
+                            recoverTunnelAfterHandover()
+                        }
+                    }
                 }
 
                 override fun onLost(network: Network) {
@@ -308,6 +345,48 @@ class VpnTunnelService : VpnService() {
         }
     }
 
+    private suspend fun recoverTunnelAfterHandover() {
+        if (isHotReloading) return
+        val ctrl = coreController ?: return
+        val pfd = tunInterface ?: return
+        val srv = activeServerRef ?: return
+        if (!ctrl.isRunning) return
+
+        // Quick probe through current core — if still alive, no reload needed!
+        val aliveMs = try {
+            ctrl.measureDelay("http://www.gstatic.com/generate_204")
+        } catch (_: Exception) {
+            -1L
+        }
+        if (aliveMs > 0L) return
+
+        isHotReloading = true
+        try {
+            Log.i("GapicVPN", "Network handover detected stale tunnel — hot-reloading Xray core in place")
+            val bridge = activeBridgeRef
+            val resolvedIps = XrayConfigBuilder.resolveHostIps(srv.host)
+            val bridgeIps = bridge?.let { XrayConfigBuilder.resolveHostIps(it.host) }.orEmpty()
+            val configJson = XrayConfigBuilder.buildFullTunnelConfig(
+                server = srv,
+                resolvedIps = resolvedIps,
+                bridgeServer = bridge,
+                bridgeResolvedIps = bridgeIps,
+                proSettings = ServerRepository.proSettings.value
+            )
+            try {
+                ctrl.stopLoop()
+            } catch (_: Exception) {
+            }
+            delay(150L)
+            ctrl.startLoop(configJson, pfd.fd)
+            Log.i("GapicVPN", "Hot-reload complete; running=${ctrl.isRunning}")
+        } catch (e: Exception) {
+            Log.w("GapicVPN", "Hot-reload error: ${e.message}")
+        } finally {
+            isHotReloading = false
+        }
+    }
+
     private fun startLiveAutoRefreshLoop() {
         autoSyncJob?.cancel()
         autoSyncJob = serviceScope.launch {
@@ -318,6 +397,11 @@ class VpnTunnelService : VpnService() {
                 val ageMin = (System.currentTimeMillis() / 1000L - lastEpoch) / 60L
                 if (ageMin >= intervalMin) {
                     ServerRepository.refreshServers()
+                }
+                val subEpoch = ServerRepository.personalSubInfo.value?.updatedEpoch ?: 0L
+                val subAgeMin = (System.currentTimeMillis() / 1000L - subEpoch) / 60L
+                if (subEpoch > 0L && subAgeMin >= 30L) {
+                    ServerRepository.refreshPersonalSubscription()
                 }
                 delay(intervalMin * 60_000L)
             }
@@ -356,8 +440,11 @@ class VpnTunnelService : VpnService() {
     private fun disconnectAndStop(errorMessage: String?) {
         connectJob?.cancel()
         connectJob = null
+        activeServerRef = null
+        activeBridgeRef = null
         stopCoreOnly()
         VpnStateHolder.setDisconnected(errorMessage)
+        GapicTileService.requestUpdate(this)
         try {
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.N) {
                 stopForeground(STOP_FOREGROUND_REMOVE)
