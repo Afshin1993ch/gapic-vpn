@@ -64,6 +64,8 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
+import androidx.compose.material3.Switch
+import androidx.compose.material3.SwitchDefaults
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
@@ -197,6 +199,7 @@ private fun GapicVpnScreen(
     val vpnState by VpnStateHolder.state.collectAsStateWithLifecycle()
     val payload by ServerRepository.payload.collectAsStateWithLifecycle()
     val personalServers by ServerRepository.personalServers.collectAsStateWithLifecycle()
+    val turboBridgeEnabled by ServerRepository.turboBridgeEnabled.collectAsStateWithLifecycle()
     val localPings by ServerRepository.localPings.collectAsStateWithLifecycle()
     val iranOpenIds by ServerRepository.iranOpenIds.collectAsStateWithLifecycle()
     val isRefreshing by ServerRepository.isRefreshing.collectAsStateWithLifecycle()
@@ -251,8 +254,8 @@ private fun GapicVpnScreen(
             )
         }
     }
-    // Sort countries so countries verified OPEN on the user's Iranian ISP automatically jump to the top!
-    val countries = remember(payload, localPings, iranOpenIds, serversByCountry) {
+    // Sort countries so countries verified OPEN/FAST jump right to the top!
+    val countries = remember(payload, localPings, iranOpenIds, serversByCountry, turboBridgeEnabled, personalServers) {
         val raw = payload?.countries.orEmpty()
         raw.sortedWith(
             compareByDescending<CountrySummary> { c ->
@@ -334,6 +337,19 @@ private fun GapicVpnScreen(
                         }
                     )
                 }
+            }
+
+            // Turbo Bridge card (boosts all 18 country flags through user's fast personal VPS!)
+            item {
+                TurboBridgeCard(
+                    hasPersonalServer = personalServers.isNotEmpty(),
+                    enabled = turboBridgeEnabled,
+                    onToggle = { enabled ->
+                        ServerRepository.setTurboBridgeEnabled(enabled)
+                        scope.launch { ServerRepository.pingAllRepresentativeServers() }
+                    },
+                    onAddPersonalClick = { showAddServerDialog = true }
+                )
             }
 
             // Auto Fastest option
@@ -452,10 +468,11 @@ private fun GapicVpnScreen(
     if (showAddServerDialog) {
         AddPersonalServerDialog(
             onDismiss = { showAddServerDialog = false },
-            onAdd = { uri, label ->
-                val res = ServerRepository.addPersonalServer(uri, label)
+            onAddSuspend = { rawText, label ->
+                val res = ServerRepository.importPersonalInput(rawText, label)
                 if (res.isSuccess) {
                     showAddServerDialog = false
+                    scope.launch { ServerRepository.pingAllRepresentativeServers() }
                 }
                 res
             }
@@ -748,6 +765,67 @@ private fun StatBadge(label: String, value: String, color: Color) {
         Text(text = label, color = TextSecondary, fontSize = 11.sp)
         Spacer(modifier = Modifier.height(2.dp))
         Text(text = value, color = color, fontSize = 13.sp, fontWeight = FontWeight.Bold)
+    }
+}
+
+@Composable
+private fun TurboBridgeCard(
+    hasPersonalServer: Boolean,
+    enabled: Boolean,
+    onToggle: (Boolean) -> Unit,
+    onAddPersonalClick: () -> Unit
+) {
+    val active = hasPersonalServer && enabled
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .clickable { if (!hasPersonalServer) onAddPersonalClick() else onToggle(!enabled) },
+        shape = RoundedCornerShape(16.dp),
+        color = if (active) AccentEmerald.copy(alpha = 0.14f) else SurfaceCard,
+        border = BorderStroke(1.dp, if (active) AccentEmerald.copy(alpha = 0.7f) else BorderSubtle)
+    ) {
+        Row(
+            modifier = Modifier.padding(horizontal = 14.dp, vertical = 12.dp),
+            verticalAlignment = Alignment.CenterVertically
+        ) {
+            Text(text = if (active) "⚡" else "🛡️", fontSize = 24.sp)
+            Spacer(modifier = Modifier.width(12.dp))
+            Column(modifier = Modifier.weight(1f)) {
+                Text(
+                    text = if (hasPersonalServer) "پل توربو (همه کشورها با سرعت بالا)" else "افزودن سرور شخصی / سابسکریپشن",
+                    color = TextPrimary,
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = when {
+                        !hasPersonalServer -> "لینک فنلاند/آلمان خودت رو اضافه کن تا آمریکا و انگلیس بدون خفگی ایران باز بشن"
+                        active -> "فعال — پرچم‌های آمریکا/انگلیس/هلند از روی سرور اختصاصی تو عبور می‌کنن"
+                        else -> "خاموش — اتصال مستقیم به سرورهای رایگان عمومی"
+                    },
+                    color = TextSecondary,
+                    fontSize = 11.sp,
+                    lineHeight = 16.sp
+                )
+            }
+            if (hasPersonalServer) {
+                Switch(
+                    checked = enabled,
+                    onCheckedChange = onToggle,
+                    colors = SwitchDefaults.colors(
+                        checkedThumbColor = Color.White,
+                        checkedTrackColor = AccentEmerald
+                    )
+                )
+            } else {
+                Icon(
+                    imageVector = Icons.Rounded.Add,
+                    contentDescription = "افزودن",
+                    tint = AccentEmerald,
+                    modifier = Modifier.size(22.dp)
+                )
+            }
+        }
     }
 }
 
@@ -1137,27 +1215,29 @@ private fun SectionTitle(title: String, trailing: String? = null) {
 @Composable
 private fun AddPersonalServerDialog(
     onDismiss: () -> Unit,
-    onAdd: (uri: String, label: String?) -> Result<ServerItem>
+    onAddSuspend: suspend (rawText: String, label: String?) -> Result<Int>
 ) {
+    val scope = rememberCoroutineScope()
     var uriText by remember { mutableStateOf("") }
     var nameText by remember { mutableStateOf("") }
+    var isLoading by remember { mutableStateOf(false) }
     var errorText by remember { mutableStateOf<String?>(null) }
 
     AlertDialog(
-        onDismissRequest = onDismiss,
+        onDismissRequest = { if (!isLoading) onDismiss() },
         containerColor = SurfaceCard,
         title = {
             Text(
-                text = "افزودن سرور شخصی",
+                text = "افزودن سرور شخصی یا سابسکریپشن",
                 color = TextPrimary,
                 fontWeight = FontWeight.Bold,
-                fontSize = 17.sp
+                fontSize = 16.sp
             )
         },
         text = {
             Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 Text(
-                    text = "می‌توانید لینک سرور شخصی خود (مثل فنلاند یا آلمان) با فرمت vless:// ، trojan:// یا vmess:// را اینجا وارد کنید:",
+                    text = "می‌توانید لینک کامل سابسکریپشن (https://...) یا کانفیگ مستقیم (vless:// / trojan:// / vmess://) را اینجا Paste کنید:",
                     color = TextSecondary,
                     fontSize = 12.sp
                 )
@@ -1166,6 +1246,7 @@ private fun AddPersonalServerDialog(
                     onValueChange = { nameText = it },
                     label = { Text("نام دلخواه (اختیاری)") },
                     singleLine = true,
+                    enabled = !isLoading,
                     modifier = Modifier.fillMaxWidth()
                 )
                 OutlinedTextField(
@@ -1174,11 +1255,19 @@ private fun AddPersonalServerDialog(
                         uriText = it
                         errorText = null
                     },
-                    label = { Text("لینک کانفیگ (vless://...)") },
+                    label = { Text("لینک سابسکریپشن یا vless://...") },
                     minLines = 3,
                     maxLines = 5,
+                    enabled = !isLoading,
                     modifier = Modifier.fillMaxWidth()
                 )
+                if (isLoading) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        CircularProgressIndicator(color = AccentEmerald, strokeWidth = 2.dp, modifier = Modifier.size(18.dp))
+                        Spacer(modifier = Modifier.width(8.dp))
+                        Text(text = "در حال دریافت سرورها...", color = TextSecondary, fontSize = 12.sp)
+                    }
+                }
                 if (!errorText.isNullOrBlank()) {
                     Text(text = errorText!!, color = AccentRose, fontSize = 12.sp)
                 }
@@ -1186,19 +1275,25 @@ private fun AddPersonalServerDialog(
         },
         confirmButton = {
             Button(
+                enabled = !isLoading,
                 onClick = {
-                    val res = onAdd(uriText, nameText.ifBlank { null })
-                    if (res.isFailure) {
-                        errorText = res.exceptionOrNull()?.message ?: "لینک نامعتبر است"
+                    scope.launch {
+                        isLoading = true
+                        errorText = null
+                        val res = onAddSuspend(uriText, nameText.ifBlank { null })
+                        isLoading = false
+                        if (res.isFailure) {
+                            errorText = res.exceptionOrNull()?.message ?: "لینک نامعتبر است"
+                        }
                     }
                 },
                 colors = ButtonDefaults.buttonColors(containerColor = AccentEmerald)
             ) {
-                Text("ذخیره سرور", fontWeight = FontWeight.Bold)
+                Text("ذخیره و فعال‌سازی", fontWeight = FontWeight.Bold)
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) {
+            TextButton(enabled = !isLoading, onClick = onDismiss) {
                 Text("انصراف", color = TextSecondary)
             }
         }

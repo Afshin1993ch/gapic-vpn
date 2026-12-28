@@ -30,27 +30,54 @@ object XrayConfigBuilder {
         }
     }
 
-    private fun cloneProxyOutbound(server: ServerItem): JsonObject {
+    fun hasVisionFlow(server: ServerItem): Boolean {
+        val flow = server.xrayOutbound
+            ?.getAsJsonObject("settings")
+            ?.get("flow")
+            ?.asString
+            ?.lowercase()
+            .orEmpty()
+        return flow.contains("vision")
+    }
+
+    private fun cloneOutbound(server: ServerItem, tag: String, dialerProxyTag: String? = null): JsonObject {
         val raw = server.xrayOutbound
             ?: throw IllegalArgumentException("کانفیگ Xray برای سرور ${server.name} موجود نیست")
         val copy = raw.deepCopy()
-        copy.addProperty("tag", "proxy")
+        copy.addProperty("tag", tag)
+        if (!dialerProxyTag.isNullOrBlank()) {
+            val stream = copy.getAsJsonObject("streamSettings") ?: JsonObject().also { copy.add("streamSettings", it) }
+            val sockopt = stream.getAsJsonObject("sockopt") ?: JsonObject().also { stream.add("sockopt", it) }
+            sockopt.addProperty("dialerProxy", dialerProxyTag)
+        }
         return copy
     }
 
     /**
-     * Lightweight config for Libv2ray.measureOutboundDelay() (no TUN inbound needed).
+     * Lightweight config for Libv2ray.measureOutboundDelay().
+     * Supports BOTH direct probes and chained Turbo Bridge probes (Phone -> Bridge -> Target).
      */
-    fun buildDelayProbeConfig(server: ServerItem, resolvedIps: List<String> = emptyList()): String {
+    fun buildDelayProbeConfig(
+        server: ServerItem,
+        resolvedIps: List<String> = emptyList(),
+        bridgeServer: ServerItem? = null,
+        bridgeResolvedIps: List<String> = emptyList()
+    ): String {
         val root = JsonObject()
         root.add("log", JsonObject().apply { addProperty("loglevel", "error") })
 
+        val hosts = JsonObject()
         if (resolvedIps.isNotEmpty() && !isIpLiteral(server.host)) {
-            val hosts = JsonObject().apply {
-                val arr = JsonArray()
-                resolvedIps.forEach { arr.add(it) }
-                add(server.host, arr)
-            }
+            val arr = JsonArray()
+            resolvedIps.forEach { arr.add(it) }
+            hosts.add(server.host, arr)
+        }
+        if (bridgeServer != null && bridgeResolvedIps.isNotEmpty() && !isIpLiteral(bridgeServer.host)) {
+            val arr = JsonArray()
+            bridgeResolvedIps.forEach { arr.add(it) }
+            hosts.add(bridgeServer.host, arr)
+        }
+        if (hosts.size() > 0) {
             root.add("dns", JsonObject().apply {
                 add("hosts", hosts)
                 add("servers", JsonArray().apply { add("1.1.1.1") })
@@ -58,7 +85,12 @@ object XrayConfigBuilder {
         }
 
         val outbounds = JsonArray().apply {
-            add(cloneProxyOutbound(server))
+            if (bridgeServer != null) {
+                add(cloneOutbound(server, "proxy", dialerProxyTag = "bridge"))
+                add(cloneOutbound(bridgeServer, "bridge"))
+            } else {
+                add(cloneOutbound(server, "proxy"))
+            }
             add(buildDirectOutbound())
         }
         root.add("outbounds", outbounds)
@@ -66,9 +98,18 @@ object XrayConfigBuilder {
     }
 
     /**
-     * Full Android Xray 26.12.22 native TUN + TCP DNS config (zero deprecation warnings).
+     * Full Android Xray 26.12.22 native TUN config:
+     * - Optional Turbo Bridge chaining (dialerProxy -> personal fast VPS)
+     * - Blocks UDP 443 (QUIC) so YouTube/Instagram/Chrome immediately use fast TCP
+     * - Fast cached DNS (UDP 1.1.1.1 + TCP 8.8.8.8 fallback)
+     * - Direct bypass for .ir domains & top Iranian services
      */
-    fun buildFullTunnelConfig(server: ServerItem, resolvedIps: List<String>): String {
+    fun buildFullTunnelConfig(
+        server: ServerItem,
+        resolvedIps: List<String>,
+        bridgeServer: ServerItem? = null,
+        bridgeResolvedIps: List<String> = emptyList()
+    ): String {
         val root = JsonObject()
 
         root.add("log", JsonObject().apply {
@@ -91,18 +132,25 @@ object XrayConfigBuilder {
             })
         })
 
-        // DNS over TCP through proxy prevents UDP-blocked free servers from breaking DNS
+        val hosts = JsonObject()
+        if (resolvedIps.isNotEmpty() && !isIpLiteral(server.host)) {
+            val arr = JsonArray()
+            resolvedIps.forEach { arr.add(it) }
+            hosts.add(server.host, arr)
+        }
+        if (bridgeServer != null && bridgeResolvedIps.isNotEmpty() && !isIpLiteral(bridgeServer.host)) {
+            val arr = JsonArray()
+            bridgeResolvedIps.forEach { arr.add(it) }
+            hosts.add(bridgeServer.host, arr)
+        }
+
         val dnsObj = JsonObject().apply {
-            if (resolvedIps.isNotEmpty() && !isIpLiteral(server.host)) {
-                val hosts = JsonObject().apply {
-                    val arr = JsonArray()
-                    resolvedIps.forEach { arr.add(it) }
-                    add(server.host, arr)
-                }
+            addProperty("queryStrategy", "UseIPv4")
+            if (hosts.size() > 0) {
                 add("hosts", hosts)
             }
             add("servers", JsonArray().apply {
-                add("tcp://1.1.1.1")
+                add("1.1.1.1")
                 add("tcp://8.8.8.8")
             })
         }
@@ -144,7 +192,12 @@ object XrayConfigBuilder {
         root.add("inbounds", inbounds)
 
         val outbounds = JsonArray().apply {
-            add(cloneProxyOutbound(server))
+            if (bridgeServer != null) {
+                add(cloneOutbound(server, "proxy", dialerProxyTag = "bridge"))
+                add(cloneOutbound(bridgeServer, "bridge"))
+            } else {
+                add(cloneOutbound(server, "proxy"))
+            }
             add(buildDirectOutbound())
             add(buildBlockOutbound())
             add(JsonObject().apply {
@@ -155,20 +208,47 @@ object XrayConfigBuilder {
         root.add("outbounds", outbounds)
 
         val rules = JsonArray().apply {
-            // Intercept DNS queries from TUN and resolve over TCP through proxy
+            // 1. Intercept DNS from TUN into Xray's built-in cached DNS resolver
             add(JsonObject().apply {
                 addProperty("type", "field")
                 add("inboundTag", JsonArray().apply { add("tun") })
                 addProperty("port", 53)
                 addProperty("outboundTag", "dns-out")
             })
-            // Block BitTorrent traffic
+            // 2. Block UDP 443 (QUIC) — forces YouTube/Instagram/Chrome onto fast TCP immediately!
+            add(JsonObject().apply {
+                addProperty("type", "field")
+                addProperty("network", "udp")
+                addProperty("port", 443)
+                addProperty("outboundTag", "block")
+            })
+            // 3. Block BitTorrent
             add(JsonObject().apply {
                 addProperty("type", "field")
                 add("protocol", JsonArray().apply { add("bittorrent") })
                 addProperty("outboundTag", "block")
             })
-            // Local LAN bypass
+            // 4. Bypass Iranian domestic sites & apps directly for zero latency
+            add(JsonObject().apply {
+                addProperty("type", "field")
+                add("domain", JsonArray().apply {
+                    add("regexp:\\.ir$")
+                    add("domain:aparat.com")
+                    add("domain:digikala.com")
+                    add("domain:bale.ai")
+                    add("domain:eitaa.com")
+                    add("domain:filimo.com")
+                    add("domain:torob.com")
+                    add("domain:namava.ir")
+                    add("domain:shaparak.ir")
+                    add("domain:nobitex.ir")
+                    add("domain:rubika.ir")
+                    add("domain:snapp.ir")
+                    add("domain:divar.ir")
+                })
+                addProperty("outboundTag", "direct")
+            })
+            // 5. Local LAN bypass
             add(JsonObject().apply {
                 addProperty("type", "field")
                 add("ip", JsonArray().apply {
@@ -179,7 +259,7 @@ object XrayConfigBuilder {
                 })
                 addProperty("outboundTag", "direct")
             })
-            // Route all remaining TCP/UDP traffic through VPN proxy
+            // 6. All remaining traffic goes through VPN proxy
             add(JsonObject().apply {
                 addProperty("type", "field")
                 addProperty("network", "tcp,udp")

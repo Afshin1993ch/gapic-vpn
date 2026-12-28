@@ -170,11 +170,14 @@ class VpnTunnelService : VpnService() {
                 disconnectAndStop("سرور معتبری انتخاب نشد.")
                 return
             }
-            VpnStateHolder.setConnecting("راه‌اندازی تونل امن ${server.flag} ${server.name}...", server)
+            val bridgeServer = if (!server.isPersonal) ServerRepository.pickCompatibleBridge(server) else null
+            val modeLabel = if (bridgeServer != null) " (پل توربو ⚡)" else ""
+            VpnStateHolder.setConnecting("راه‌اندازی تونل امن ${server.flag} ${server.name}$modeLabel...", server)
 
-            // Resolve server domain BEFORE opening TUN so Xray connects directly without DNS deadlock
+            // Resolve BOTH server & bridge domains BEFORE opening TUN so Xray connects directly without DNS deadlock
             val resolvedIps = XrayConfigBuilder.resolveHostIps(server.host)
-            val configJson = XrayConfigBuilder.buildFullTunnelConfig(server, resolvedIps)
+            val bridgeIps = bridgeServer?.let { XrayConfigBuilder.resolveHostIps(it.host) }.orEmpty()
+            val configJson = XrayConfigBuilder.buildFullTunnelConfig(server, resolvedIps, bridgeServer, bridgeIps)
 
             val vpnBuilder = Builder()
                 .setSession("${server.flag} ${server.name}")
@@ -210,12 +213,17 @@ class VpnTunnelService : VpnService() {
             }
 
             registerNetworkHandoverCallback()
-            VpnStateHolder.setConnected(server, measuredPing)
+            val displayServer = if (bridgeServer != null) {
+                server.copy(name = "${server.name} · پل توربو ⚡")
+            } else {
+                server
+            }
+            VpnStateHolder.setConnected(displayServer, measuredPing)
             updateNotification(
-                "متصل · ${server.flag} ${server.name}",
+                "متصل · ${displayServer.flag} ${displayServer.name}",
                 "${server.protoLabel}${measuredPing?.let { " · ${it}ms" } ?: ""}"
             )
-            startStatsLoop(server)
+            startStatsLoop(displayServer)
             startLiveAutoRefreshLoop()
         } catch (e: Exception) {
             disconnectAndStop("خطای اتصال: ${e.message ?: e.javaClass.simpleName}")

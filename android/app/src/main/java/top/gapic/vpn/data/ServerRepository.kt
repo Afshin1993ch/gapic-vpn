@@ -1,7 +1,9 @@
 package top.gapic.vpn.data
 
+import android.annotation.SuppressLint
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Base64
 import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
@@ -32,7 +34,12 @@ import java.io.File
 import java.net.InetSocketAddress
 import java.net.Proxy
 import java.net.Socket
+import java.security.SecureRandom
+import java.security.cert.X509Certificate
 import java.util.concurrent.TimeUnit
+import javax.net.ssl.SSLContext
+import javax.net.ssl.TrustManager
+import javax.net.ssl.X509TrustManager
 
 object ServerRepository {
     private const val PREFS_NAME = "gapic_vpn_prefs"
@@ -40,6 +47,7 @@ object ServerRepository {
     private const val KEY_INTERVAL_MIN = "refresh_interval_min"
     private const val KEY_SELECTED_COUNTRY = "selected_country_code"
     private const val KEY_PERSONAL_SERVERS = "personal_servers_json"
+    private const val KEY_TURBO_BRIDGE = "turbo_bridge_enabled"
     private const val CACHE_FILENAME = "servers_cache.json"
 
     private val gson = Gson()
@@ -52,17 +60,20 @@ object ServerRepository {
     private val _personalServers = MutableStateFlow<List<ServerItem>>(emptyList())
     val personalServers: StateFlow<List<ServerItem>> = _personalServers.asStateFlow()
 
+    private val _turboBridgeEnabled = MutableStateFlow(true)
+    val turboBridgeEnabled: StateFlow<Boolean> = _turboBridgeEnabled.asStateFlow()
+
     private val _localPings = MutableStateFlow<Map<String, Long>>(emptyMap())
     val localPings: StateFlow<Map<String, Long>> = _localPings.asStateFlow()
+
+    private val _iranOpenIds = MutableStateFlow<Set<String>>(emptySet())
+    val iranOpenIds: StateFlow<Set<String>> = _iranOpenIds.asStateFlow()
 
     private val _isRefreshing = MutableStateFlow(false)
     val isRefreshing: StateFlow<Boolean> = _isRefreshing.asStateFlow()
 
     private val _isPinging = MutableStateFlow(false)
     val isPinging: StateFlow<Boolean> = _isPinging.asStateFlow()
-
-    private val _iranOpenIds = MutableStateFlow<Set<String>>(emptySet())
-    val iranOpenIds: StateFlow<Set<String>> = _iranOpenIds.asStateFlow()
 
     private val _lastSyncError = MutableStateFlow<String?>(null)
     val lastSyncError: StateFlow<String?> = _lastSyncError.asStateFlow()
@@ -75,8 +86,53 @@ object ServerRepository {
         appContext = context.applicationContext
         prefs = appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
         _selectedCountry.value = prefs.getString(KEY_SELECTED_COUNTRY, "AUTO") ?: "AUTO"
+        _turboBridgeEnabled.value = prefs.getBoolean(KEY_TURBO_BRIDGE, true)
         loadCacheFromDisk()
         loadPersonalServers()
+    }
+
+    fun setTurboBridgeEnabled(enabled: Boolean) {
+        _turboBridgeEnabled.value = enabled
+        prefs.edit().putBoolean(KEY_TURBO_BRIDGE, enabled).apply()
+        _localPings.value = emptyMap()
+    }
+
+    fun isTurboBridgeActive(): Boolean {
+        return _turboBridgeEnabled.value && _personalServers.value.isNotEmpty()
+    }
+
+    /**
+     * Picks the best personal server to act as the Turbo Relay Bridge for [targetServer].
+     * Enforces Xray's rule: never chain xtls-rprx-vision inside xtls-rprx-vision.
+     */
+    fun pickCompatibleBridge(targetServer: ServerItem): ServerItem? {
+        if (!isTurboBridgeActive() || targetServer.isPersonal) return null
+        val personal = _personalServers.value
+        if (personal.isEmpty()) return null
+
+        val targetHasVision = XrayConfigBuilder.hasVisionFlow(targetServer)
+        val pings = _localPings.value
+        val sortedPersonal = personal.sortedWith(
+            compareBy<ServerItem> { srv ->
+                val p = pings[srv.id]
+                when {
+                    p != null && p > 0L -> p
+                    p != null && p < 0L -> 999999L
+                    // Prefer fast TCP Reality over XHTTP/WS when compatible
+                    srv.network == "tcp" -> 100L
+                    srv.network == "xhttp" -> 200L
+                    else -> 300L
+                }
+            }
+        )
+
+        if (!targetHasVision) {
+            // Non-Vision target can ride on ANY bridge (including ultra-fast Finland-Main Vision!)
+            return sortedPersonal.firstOrNull()
+        }
+
+        // Vision target MUST ride on a non-Vision bridge (e.g. XHTTP or WS/CDN)
+        return sortedPersonal.firstOrNull { !XrayConfigBuilder.hasVisionFlow(it) }
     }
 
     fun getServersUrl(): String {
@@ -130,7 +186,6 @@ object ServerRepository {
             }
         } catch (_: Exception) {
         }
-        // Fallback to bundled seed servers so app works on first launch even offline or behind ISP blocks
         try {
             appContext.assets.open("servers_seed.json").bufferedReader(Charsets.UTF_8).use { reader ->
                 val raw = reader.readText()
@@ -154,25 +209,106 @@ object ServerRepository {
         }
     }
 
-    fun addPersonalServer(uri: String, label: String? = null): Result<ServerItem> {
-        val parsed = PersonalUriParser.parse(uri, label)
-            ?: return Result.failure(IllegalArgumentException("فرمت لینک معتبر نیست (فقط vless:// ، trojan:// یا vmess://)"))
-        val updated = listOf(parsed) + _personalServers.value
-        _personalServers.value = updated
-        prefs.edit().putString(KEY_PERSONAL_SERVERS, gson.toJson(updated)).apply()
-        return Result.success(parsed)
+    private fun savePersonalServers(list: List<ServerItem>) {
+        _personalServers.value = list
+        prefs.edit().putString(KEY_PERSONAL_SERVERS, gson.toJson(list)).apply()
+    }
+
+    /**
+     * Imports either:
+     *  - One or multiple direct URIs (vless://, trojan://, vmess://)
+     *  - OR an http(s):// subscription link (e.g. 3X-UI Europe-VIP subscription, including self-signed HTTPS!)
+     */
+    suspend fun importPersonalInput(rawInput: String, label: String? = null): Result<Int> = withContext(Dispatchers.IO) {
+        val text = rawInput.trim()
+        if (text.isBlank()) {
+            return@withContext Result.failure(IllegalArgumentException("لینک سرور یا سابسکریپشن را وارد کنید"))
+        }
+
+        val uriRegex = Regex("""(?i)(?:vless|trojan|vmess)://[^\s<>\"'`]+""")
+        val foundUris = mutableListOf<String>()
+
+        if (text.startsWith("http://", ignoreCase = true) || text.startsWith("https://", ignoreCase = true)) {
+            try {
+                val body = fetchUserSubscription(text)
+                foundUris.addAll(uriRegex.findAll(body).map { it.value })
+                if (foundUris.isEmpty()) {
+                    val cleaned = body.replace(Regex("""\s+"""), "")
+                    val decoded = try {
+                        String(Base64.decode(cleaned, Base64.DEFAULT or Base64.URL_SAFE), Charsets.UTF_8)
+                    } catch (_: Exception) {
+                        ""
+                    }
+                    foundUris.addAll(uriRegex.findAll(decoded).map { it.value })
+                }
+            } catch (e: Exception) {
+                return@withContext Result.failure(
+                    IllegalArgumentException("خطا در دریافت لینک سابسکریپشن: ${e.message ?: "خطای شبکه"}")
+                )
+            }
+        } else {
+            foundUris.addAll(uriRegex.findAll(text).map { it.value })
+        }
+
+        val parsedItems = foundUris.mapIndexedNotNull { idx, u ->
+            val customName = if (!label.isNullOrBlank()) {
+                if (foundUris.size == 1) label else "$label #${idx + 1}"
+            } else {
+                null
+            }
+            PersonalUriParser.parse(u, customName)
+        }
+
+        if (parsedItems.isEmpty()) {
+            return@withContext Result.failure(
+                IllegalArgumentException("هیچ کانفیگ معتبری (vless / trojan / vmess) در لینک پیدا نشد")
+            )
+        }
+
+        val existingUris = _personalServers.value.map { it.uri }.toSet()
+        val fresh = parsedItems.filterNot { it.uri in existingUris }
+        val updated = fresh + _personalServers.value
+        savePersonalServers(updated)
+        Result.success(parsedItems.size)
+    }
+
+    @SuppressLint("CustomX509TrustManager", "TrustAllX509TrustManager")
+    private fun fetchUserSubscription(url: String): String {
+        val trustAll = arrayOf<TrustManager>(object : X509TrustManager {
+            override fun checkClientTrusted(chain: Array<X509Certificate>, authType: String) {}
+            override fun checkServerTrusted(chain: Array<X509Certificate>, authType: String) {}
+            override fun getAcceptedIssuers(): Array<X509Certificate> = emptyArray()
+        })
+        val sslCtx = SSLContext.getInstance("TLS").apply {
+            init(null, trustAll, SecureRandom())
+        }
+        val client = OkHttpClient.Builder()
+            .sslSocketFactory(sslCtx.socketFactory, trustAll[0] as X509TrustManager)
+            .hostnameVerifier { _, _ -> true }
+            .connectTimeout(12, TimeUnit.SECONDS)
+            .readTimeout(15, TimeUnit.SECONDS)
+            .build()
+
+        val req = Request.Builder()
+            .url(url)
+            .header("User-Agent", "v2rayN/7.0")
+            .build()
+        client.newCall(req).execute().use { resp ->
+            if (!resp.isSuccessful) throw IllegalStateException("HTTP ${resp.code}")
+            return resp.body?.string().orEmpty()
+        }
     }
 
     fun removePersonalServer(serverId: String) {
         val updated = _personalServers.value.filterNot { it.id == serverId }
-        _personalServers.value = updated
-        prefs.edit().putString(KEY_PERSONAL_SERVERS, gson.toJson(updated)).apply()
+        savePersonalServers(updated)
     }
 
     fun getCandidatesForSelection(selectionCode: String, excludeServerId: String? = null): List<ServerItem> {
         val all = _payload.value?.servers.orEmpty()
         val pings = _localPings.value
         val openSet = _iranOpenIds.value
+        val turbo = isTurboBridgeActive()
         val base = when (selectionCode) {
             "AUTO" -> all
             "CUSTOM" -> _personalServers.value
@@ -183,14 +319,24 @@ object ServerRepository {
         return base.sortedWith(
             compareByDescending<ServerItem> { srv ->
                 val p = pings[srv.id]
+                val bridgeBonus = if (turbo && !srv.isPersonal) {
+                    val b = pickCompatibleBridge(srv)
+                    when {
+                        b != null && b.network == "tcp" -> 1200.0  // Can ride on ultra-fast Finland-Main!
+                        b != null -> 600.0                         // Can ride on XHTTP/CDN bridge
+                        else -> -8000.0                            // Incompatible Vision-in-Vision
+                    }
+                } else {
+                    0.0
+                }
                 val localReachBonus = when {
                     p != null && p > 0 -> 2000.0 - (p.coerceAtMost(2000L) / 3.0)
-                    srv.id in openSet -> 900.0
+                    !turbo && srv.id in openSet -> 900.0
                     p != null && p < 0 -> -5000.0
                     else -> 0.0
                 }
                 val backendScore = srv.qualityScore.toDouble() * 3.0 + srv.speedMbps.coerceAtMost(100.0) * 1.5
-                localReachBonus + backendScore
+                bridgeBonus + localReachBonus + backendScore
             }
         )
     }
@@ -206,10 +352,11 @@ object ServerRepository {
 
             val primary = getServersUrl()
             val urls = buildList {
-                add(primary)
+                // jsDelivr CDN (27ms in Iran!) + GitHub Raw
                 deriveFallbackUrls(primary).forEach { fb ->
                     if (fb !in this) add(fb)
                 }
+                if (primary !in this) add(primary)
             }
 
             val clients = buildList {
@@ -237,7 +384,7 @@ object ServerRepository {
                         val req = Request.Builder()
                             .url(url)
                             .header("Cache-Control", "no-cache")
-                            .header("User-Agent", "GapicVPN-Android/1.0")
+                            .header("User-Agent", "GapicVPN-Android/2.0")
                             .build()
                         client.newCall(req).execute().use { resp ->
                             if (!resp.isSuccessful) {
@@ -292,16 +439,12 @@ object ServerRepository {
                 list.add("https://gcore.jsdelivr.net/gh/$user/$repo@$branch/$path")
                 if (branch != "main") {
                     list.add("https://raw.githubusercontent.com/$user/$repo/main/$path")
-                    list.add("https://cdn.jsdelivr.net/gh/$user/$repo@main/$path")
                 }
             }
         }
         return list.distinct()
     }
 
-    /**
-     * Ultra-fast direct TCP handshake test from the user's real Iranian network (~1.5s across 100 servers).
-     */
     private fun tcpProbeOnce(host: String, port: Int, timeoutMs: Int = 1500): Long {
         val start = System.currentTimeMillis()
         val socket = Socket()
@@ -318,9 +461,6 @@ object ServerRepository {
         }
     }
 
-    /**
-     * Stage-1 parallel TCP scan across ALL servers to filter out Iran-IP-blocked nodes in ~1.5 seconds.
-     */
     suspend fun scanTcpReachableServers(servers: List<ServerItem>): List<Pair<ServerItem, Long>> = withContext(Dispatchers.IO) {
         if (servers.isEmpty()) return@withContext emptyList()
         val sem = Semaphore(28)
@@ -348,60 +488,89 @@ object ServerRepository {
                 m
             }
         }
-        Log.i("GapicVPN", "Iran TCP scan: ${reachable.size}/${servers.size} servers reachable from this ISP")
+        Log.i("GapicVPN", "Iran TCP scan: ${reachable.size}/${servers.size} reachable")
         reachable
     }
 
-    suspend fun measureRealPing(server: ServerItem, timeoutMs: Long = 6500L): Long = withContext(Dispatchers.IO) {
+    suspend fun measureRealPing(
+        server: ServerItem,
+        timeoutMs: Long = 6500L,
+        useBridgeIfEnabled: Boolean = true
+    ): Long = withContext(Dispatchers.IO) {
         try {
             XrayCoreEnv.ensureInit(appContext)
+            val bridge = if (useBridgeIfEnabled && !server.isPersonal) pickCompatibleBridge(server) else null
             val resolvedIps = XrayConfigBuilder.resolveHostIps(server.host)
-            val probeJson = XrayConfigBuilder.buildDelayProbeConfig(server, resolvedIps)
-            // Plain HTTP generate_204 inside the encrypted VLESS/Reality tunnel avoids Android CA issues and saves 1 RTT
+            val bridgeIps = bridge?.let { XrayConfigBuilder.resolveHostIps(it.host) }.orEmpty()
+            val probeJson = XrayConfigBuilder.buildDelayProbeConfig(server, resolvedIps, bridge, bridgeIps)
             val ms = withTimeoutOrNull(timeoutMs) {
                 Libv2ray.measureOutboundDelay(probeJson, "http://www.gstatic.com/generate_204")
             } ?: -1L
             val result = if (ms > 0) ms else -1L
+            val modeTag = if (bridge != null) "BRIDGE(${bridge.name})" else "DIRECT"
             if (result > 0) {
-                Log.i("GapicVPN", "RealPing OK: ${server.countryCode} ${server.name} (${server.host}:${server.port}) = ${result}ms")
+                Log.i("GapicVPN", "RealPing OK [$modeTag]: ${server.countryCode} ${server.name} = ${result}ms")
                 _iranOpenIds.update { it + server.id }
             } else {
-                Log.w("GapicVPN", "RealPing TIMEOUT/FAIL: ${server.countryCode} ${server.name} (${server.host}:${server.port})")
+                Log.w("GapicVPN", "RealPing FAIL [$modeTag]: ${server.countryCode} ${server.name}")
             }
             _localPings.update { it + (server.id to result) }
             result
         } catch (e: Exception) {
-            Log.w("GapicVPN", "RealPing ERR [${server.countryCode} ${server.host}:${server.port}]: ${e.message}")
+            Log.w("GapicVPN", "RealPing ERR [${server.countryCode} ${server.host}]: ${e.message}")
             _localPings.update { it + (server.id to -1L) }
             -1L
         }
     }
 
-    /**
-     * 2-Stage Smart Iran Scan:
-     *   Stage 1: Parallel TCP scan across ALL servers (~1.5s) to drop IP-blocked nodes immediately.
-     *   Stage 2: Real Xray HTTP-204 test on the top Iran-TCP-open servers of EVERY reachable country!
-     */
     suspend fun pingAllRepresentativeServers() = withContext(Dispatchers.IO) {
         if (!_isPinging.compareAndSet(false, true)) return@withContext
         try {
-            val allServers = _personalServers.value + _payload.value?.servers.orEmpty()
-            if (allServers.isEmpty()) return@withContext
-
-            val tcpOpen = scanTcpReachableServers(allServers)
-            val byCountry = tcpOpen.groupBy { it.first.countryCode }
-            val toRealPing = mutableListOf<ServerItem>()
-            toRealPing.addAll(_personalServers.value)
-            byCountry.values.forEach { list ->
-                toRealPing.addAll(list.take(3).map { it.first })
-            }
+            val personal = _personalServers.value
+            val publicServers = _payload.value?.servers.orEmpty()
+            if (personal.isEmpty() && publicServers.isEmpty()) return@withContext
 
             val sem = Semaphore(4)
+            // Always real-ping personal servers directly first so we know the fastest Turbo Bridge!
+            if (personal.isNotEmpty()) {
+                coroutineScope {
+                    personal.map { srv ->
+                        async {
+                            sem.withPermit { measureRealPing(srv, 5500L, useBridgeIfEnabled = false) }
+                        }
+                    }.awaitAll()
+                }
+            }
+
+            val toRealPing = if (isTurboBridgeActive()) {
+                // Turbo Bridge bypasses Iran IP blocks! Pick top bridge-compatible servers per country
+                val byCountry = publicServers.groupBy { it.countryCode }
+                buildList {
+                    byCountry.values.forEach { list ->
+                        val compat = list.filter { pickCompatibleBridge(it) != null }
+                            .sortedByDescending {
+                                val b = pickCompatibleBridge(it)
+                                (if (b?.network == "tcp") 1000 else 0) + it.qualityScore
+                            }
+                        addAll(compat.take(3))
+                    }
+                }
+            } else {
+                // Direct Free Mode: Stage-1 fast TCP scan across all 100 servers on Iran ISP
+                val tcpOpen = scanTcpReachableServers(publicServers)
+                val byCountry = tcpOpen.groupBy { it.first.countryCode }
+                buildList {
+                    byCountry.values.forEach { list ->
+                        addAll(list.take(3).map { it.first })
+                    }
+                }
+            }
+
             coroutineScope {
                 toRealPing.distinctBy { it.id }.map { srv ->
                     async {
                         sem.withPermit {
-                            measureRealPing(srv, 6500L)
+                            measureRealPing(srv, 6500L, useBridgeIfEnabled = true)
                         }
                     }
                 }.awaitAll()
@@ -411,47 +580,45 @@ object ServerRepository {
         }
     }
 
-    /**
-     * 2-Stage Smart Connect Selector:
-     *   Stage 1: Scans ALL candidates in the selected country (or ALL 100 servers for AUTO) via fast TCP (~1.5s).
-     *   Stage 2: Real Xray delay test on top 10 Iran-TCP-open servers, returning the fastest verified working node!
-     */
     suspend fun findFastestWorkingServer(
         candidates: List<ServerItem>,
-        maxCandidates: Int = 10
+        maxCandidates: Int = 12
     ): Pair<ServerItem, Long>? = withContext(Dispatchers.IO) {
         if (candidates.isEmpty()) return@withContext null
 
-        // Stage 1: Filter ALL candidates by real Iran TCP reachability first (~1.5s!)
-        val tcpOpen = scanTcpReachableServers(candidates)
-        val probePool = if (tcpOpen.isNotEmpty()) {
-            tcpOpen.take(maxCandidates).map { it.first }
+        val probePool = if (isTurboBridgeActive() && candidates.none { it.isPersonal }) {
+            // In Turbo Bridge mode, filter to bridge-compatible servers (fast TCP bridge first!)
+            candidates.filter { pickCompatibleBridge(it) != null }.take(maxCandidates)
         } else {
-            candidates.take(maxCandidates)
+            // Direct mode: fast Iran TCP scan first
+            val tcpOpen = scanTcpReachableServers(candidates)
+            if (tcpOpen.isNotEmpty()) {
+                tcpOpen.take(maxCandidates).map { it.first }
+            } else {
+                candidates.take(maxCandidates)
+            }
         }
 
-        // Stage 2: Real Xray end-to-end 204 test ONLY on Iran-reachable servers
         val sem = Semaphore(4)
         val results = coroutineScope {
             probePool.map { srv ->
                 async {
                     sem.withPermit {
-                        val ms = measureRealPing(srv, 6000L)
+                        val ms = measureRealPing(srv, 6000L, useBridgeIfEnabled = true)
                         srv to ms
                     }
                 }
             }.awaitAll()
         }
 
-        // Pick best server balancing low real Iran ping + high backend speed/quality
         results
             .filter { it.second > 0L }
             .maxByOrNull { (srv, pingMs) ->
                 val pingScore = (2000.0 - pingMs.coerceAtMost(2000L)) / 18.0
                 val bwScore = srv.speedMbps.coerceAtMost(80.0) * 1.4
                 val qScore = srv.qualityScore.toDouble()
-                pingScore + bwScore + qScore
+                val fastBridgeBonus = if (isTurboBridgeActive() && pickCompatibleBridge(srv)?.network == "tcp") 150.0 else 0.0
+                pingScore + bwScore + qScore + fastBridgeBonus
             }
-            ?: tcpOpen.firstOrNull()?.let { it.first to it.second }
     }
 }
