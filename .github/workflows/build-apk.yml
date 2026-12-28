@@ -29,6 +29,14 @@ jobs:
         with:
           gradle-version: '8.11.1'
 
+      - name: Bundle latest verified servers.json as offline seed asset
+        run: |
+          mkdir -p android/app/src/main/assets
+          if [ -f output/servers.json ]; then
+            cp output/servers.json android/app/src/main/assets/servers_seed.json
+            ls -lh android/app/src/main/assets/servers_seed.json
+          fi
+
       - name: Download official AndroidLibXrayLite v26.12.22 (libv2ray.aar)
         run: |
           mkdir -p android/app/libs

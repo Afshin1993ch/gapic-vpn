@@ -201,11 +201,9 @@ private fun GapicVpnScreen(
     var showSettingsDialog by remember { mutableStateOf(false) }
     var elapsedSeconds by remember { mutableLongStateOf(0L) }
 
-    // Initial server fetch on app startup
+    // Silently refresh server list on startup (bundled seed servers already show instantly!)
     LaunchedEffect(Unit) {
-        if (payload == null) {
-            ServerRepository.refreshServers()
-        }
+        ServerRepository.refreshServers()
     }
 
     // Live connection timer
@@ -225,18 +223,9 @@ private fun GapicVpnScreen(
     val serversByCountry = remember(allServers) { allServers.groupBy { it.countryCode } }
 
     Scaffold(
-        containerColor = BgMidnight
-    ) { innerPadding ->
-        LazyColumn(
-            modifier = Modifier
-                .fillMaxSize()
-                .padding(innerPadding)
-                .statusBarsPadding(),
-            contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
-            verticalArrangement = Arrangement.spacedBy(12.dp)
-        ) {
-            // Top bar
-            item {
+        containerColor = BgMidnight,
+        topBar = {
+            Surface(color = BgMidnight) {
                 TopHeaderBar(
                     totalServers = allServers.size,
                     updatedEpoch = payload?.updatedEpoch ?: 0L,
@@ -245,10 +234,22 @@ private fun GapicVpnScreen(
                     onRefresh = { scope.launch { ServerRepository.refreshServers() } },
                     onPingTest = { scope.launch { ServerRepository.pingAllRepresentativeServers() } },
                     onAddPersonal = { showAddServerDialog = true },
-                    onOpenSettings = { showSettingsDialog = true }
+                    onOpenSettings = { showSettingsDialog = true },
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .statusBarsPadding()
+                        .padding(horizontal = 16.dp, vertical = 10.dp)
                 )
             }
-
+        }
+    ) { innerPadding ->
+        LazyColumn(
+            modifier = Modifier
+                .fillMaxSize()
+                .padding(innerPadding),
+            contentPadding = PaddingValues(start = 16.dp, end = 16.dp, top = 8.dp, bottom = 24.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
             // Hero connect/disconnect section
             item {
                 HeroConnectCard(
@@ -275,7 +276,10 @@ private fun GapicVpnScreen(
                 item {
                     ErrorBanner(
                         message = errMsg,
-                        onDismiss = { VpnStateHolder.clearError() }
+                        onDismiss = {
+                            VpnStateHolder.clearError()
+                            ServerRepository.clearSyncError()
+                        }
                     )
                 }
             }
@@ -432,7 +436,8 @@ private fun TopHeaderBar(
     onRefresh: () -> Unit,
     onPingTest: () -> Unit,
     onAddPersonal: () -> Unit,
-    onOpenSettings: () -> Unit
+    onOpenSettings: () -> Unit,
+    modifier: Modifier = Modifier
 ) {
     val infiniteTransition = rememberInfiniteTransition(label = "refreshSpin")
     val spinAngle by infiniteTransition.animateFloat(
@@ -446,34 +451,40 @@ private fun TopHeaderBar(
     )
 
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = modifier,
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.SpaceBetween
     ) {
-        Column {
+        Column(modifier = Modifier.weight(1f)) {
             Text(
                 text = "گپیک VPN",
                 color = TextPrimary,
-                fontSize = 22.sp,
-                fontWeight = FontWeight.Bold
+                fontSize = 20.sp,
+                lineHeight = 28.sp,
+                fontWeight = FontWeight.Bold,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
             val updatedText = formatRelativeTime(updatedEpoch)
             Text(
                 text = if (totalServers > 0) "$totalServers سرور فعال · $updatedText" else "به‌روزرسانی خودکار سرورها",
                 color = TextSecondary,
-                fontSize = 12.sp
+                fontSize = 11.sp,
+                lineHeight = 16.sp,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
             )
         }
 
         Row(verticalAlignment = Alignment.CenterVertically) {
-            IconButton(onClick = onPingTest, enabled = !isPinging && totalServers > 0) {
+            IconButton(onClick = onPingTest, enabled = !isPinging && totalServers > 0, modifier = Modifier.size(40.dp)) {
                 Icon(
                     imageVector = Icons.Rounded.Bolt,
                     contentDescription = "تست پینگ",
                     tint = if (isPinging) AccentAmber else AccentEmerald
                 )
             }
-            IconButton(onClick = onRefresh, enabled = !isRefreshing) {
+            IconButton(onClick = onRefresh, enabled = !isRefreshing, modifier = Modifier.size(40.dp)) {
                 Icon(
                     imageVector = Icons.Rounded.Refresh,
                     contentDescription = "به‌روزرسانی",
@@ -481,14 +492,14 @@ private fun TopHeaderBar(
                     modifier = Modifier.rotate(if (isRefreshing) spinAngle else 0f)
                 )
             }
-            IconButton(onClick = onAddPersonal) {
+            IconButton(onClick = onAddPersonal, modifier = Modifier.size(40.dp)) {
                 Icon(
                     imageVector = Icons.Rounded.Add,
                     contentDescription = "افزودن سرور شخصی",
                     tint = TextPrimary
                 )
             }
-            IconButton(onClick = onOpenSettings) {
+            IconButton(onClick = onOpenSettings, modifier = Modifier.size(40.dp)) {
                 Icon(
                     imageVector = Icons.Rounded.Settings,
                     contentDescription = "تنظیمات",

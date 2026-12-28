@@ -97,11 +97,38 @@ object ServerRepository {
         prefs.edit().putString(KEY_SELECTED_COUNTRY, code).apply()
     }
 
+    fun clearSyncError() {
+        _lastSyncError.value = null
+    }
+
+    private fun isNetworkAvailable(): Boolean {
+        return try {
+            val cm = appContext.getSystemService(android.net.ConnectivityManager::class.java)
+            val net = cm?.activeNetwork ?: return false
+            val caps = cm.getNetworkCapabilities(net) ?: return false
+            caps.hasCapability(android.net.NetworkCapabilities.NET_CAPABILITY_INTERNET)
+        } catch (_: Exception) {
+            true
+        }
+    }
+
     private fun loadCacheFromDisk() {
         try {
             val file = File(appContext.filesDir, CACHE_FILENAME)
             if (file.exists()) {
                 val parsed = gson.fromJson(file.readText(Charsets.UTF_8), ServersPayload::class.java)
+                if (parsed != null && parsed.servers.isNotEmpty()) {
+                    _payload.value = parsed
+                    return
+                }
+            }
+        } catch (_: Exception) {
+        }
+        // Fallback to bundled seed servers so app works on first launch even offline or behind ISP blocks
+        try {
+            appContext.assets.open("servers_seed.json").bufferedReader(Charsets.UTF_8).use { reader ->
+                val raw = reader.readText()
+                val parsed = gson.fromJson(raw, ServersPayload::class.java)
                 if (parsed != null && parsed.servers.isNotEmpty()) {
                     _payload.value = parsed
                 }
@@ -160,11 +187,17 @@ object ServerRepository {
         if (!_isRefreshing.compareAndSet(false, true)) return@withContext false
         _lastSyncError.value = null
         try {
+            if (!isNetworkAvailable()) {
+                _lastSyncError.value = "اینترنت گوشی (وای‌فای یا دیتای موبایل) خاموش است."
+                return@withContext false
+            }
+
             val primary = getServersUrl()
             val urls = buildList {
                 add(primary)
-                val fallback = deriveFallbackUrl(primary)
-                if (fallback != null && fallback != primary) add(fallback)
+                deriveFallbackUrls(primary).forEach { fb ->
+                    if (fb !in this) add(fb)
+                }
             }
 
             val clients = buildList {
@@ -179,13 +212,13 @@ object ServerRepository {
                 }
                 add(
                     OkHttpClient.Builder()
-                        .connectTimeout(12, TimeUnit.SECONDS)
-                        .readTimeout(15, TimeUnit.SECONDS)
+                        .connectTimeout(10, TimeUnit.SECONDS)
+                        .readTimeout(12, TimeUnit.SECONDS)
                         .build()
                 )
             }
 
-            var lastErr = "خطا در دریافت لیست سرورها"
+            var lastErr = "ارتباط با سرور لیست برقرار نشد. اینترنت را چک کنید."
             for (client in clients) {
                 for (url in urls) {
                     try {
@@ -196,7 +229,7 @@ object ServerRepository {
                             .build()
                         client.newCall(req).execute().use { resp ->
                             if (!resp.isSuccessful) {
-                                lastErr = "کد خطای سرور: ${resp.code}"
+                                lastErr = "خطا در دریافت لیست (کد ${resp.code})"
                                 return@use
                             }
                             val body = resp.body?.string().orEmpty()
@@ -207,11 +240,18 @@ object ServerRepository {
                                 _lastSyncError.value = null
                                 return@withContext true
                             } else {
-                                lastErr = "لیست سرورها خالی است"
+                                lastErr = "لیست سرورها خالی بود"
                             }
                         }
                     } catch (e: Exception) {
-                        lastErr = e.message ?: "خطای شبکه"
+                        val msg = e.message.orEmpty()
+                        lastErr = when {
+                            msg.contains("Unable to resolve host", ignoreCase = true) ->
+                                "دسترسی به اینترنت یا DNS برقرار نیست. وای‌فای/دیتا را بررسی کنید."
+                            msg.contains("timeout", ignoreCase = true) ->
+                                "پاسخ از سرور لیست طول کشید. دوباره تلاش کنید."
+                            else -> "خطا در دریافت لیست سرورها (اینترنت را چک کنید)."
+                        }
                     }
                 }
             }
@@ -222,11 +262,11 @@ object ServerRepository {
         }
     }
 
-    private fun deriveFallbackUrl(primary: String): String? {
+    private fun deriveFallbackUrls(primary: String): List<String> {
+        val list = mutableListOf<String>()
         if (primary == BuildConfig.DEFAULT_SERVERS_URL && BuildConfig.FALLBACK_SERVERS_URL.isNotBlank()) {
-            return BuildConfig.FALLBACK_SERVERS_URL
+            list.add(BuildConfig.FALLBACK_SERVERS_URL)
         }
-        // Convert https://raw.githubusercontent.com/{user}/{repo}/{branch}/{path} -> jsDelivr mirror
         val prefix = "https://raw.githubusercontent.com/"
         if (primary.startsWith(prefix)) {
             val parts = primary.removePrefix(prefix).split("/")
@@ -235,10 +275,12 @@ object ServerRepository {
                 val repo = parts[1]
                 val branch = parts[2]
                 val path = parts.drop(3).joinToString("/")
-                return "https://cdn.jsdelivr.net/gh/$user/$repo@$branch/$path"
+                list.add("https://cdn.jsdelivr.net/gh/$user/$repo@$branch/$path")
+                list.add("https://fastly.jsdelivr.net/gh/$user/$repo@$branch/$path")
+                list.add("https://gcore.jsdelivr.net/gh/$user/$repo@$branch/$path")
             }
         }
-        return null
+        return list.distinct()
     }
 
     suspend fun measureRealPing(server: ServerItem, timeoutMs: Long = 6000L): Long = withContext(Dispatchers.IO) {

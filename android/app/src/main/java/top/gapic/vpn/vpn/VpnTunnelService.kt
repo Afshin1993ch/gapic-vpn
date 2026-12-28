@@ -206,6 +206,15 @@ class VpnTunnelService : VpnService() {
                 "${server.protoLabel}${measuredPing?.let { " · ${it}ms" } ?: ""}"
             )
             startStatsLoop(server)
+            // Silently refresh server list through the active VPN tunnel if list is older than 15 min
+            serviceScope.launch {
+                val lastEpoch = ServerRepository.payload.value?.updatedEpoch ?: 0L
+                val ageMin = (System.currentTimeMillis() / 1000L - lastEpoch) / 60L
+                if (ageMin >= 15L) {
+                    delay(2000L)
+                    ServerRepository.refreshServers()
+                }
+            }
         } catch (e: Exception) {
             disconnectAndStop("خطای اتصال: ${e.message ?: e.javaClass.simpleName}")
         }
