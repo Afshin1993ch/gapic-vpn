@@ -1,0 +1,21 @@
+# Build artifacts & local binaries
+backend/bin/
+*.apk
+*.aab
+*.jks
+*.keystore
+local.properties
+
+# Android / Gradle
+android/.gradle/
+android/build/
+android/app/build/
+android/app/libs/*.aar
+android/app/libs/*.jar
+android/.idea/
+*.iml
+
+# Python
+__pycache__/
+*.pyc
+.venv/

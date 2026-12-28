@@ -1,0 +1,114 @@
+{
+  "updated_utc": "2026-12-28T13:52:30Z",
+  "verified_with_xray": true,
+  "total_collected": 4555,
+  "working_unique_ips": 34,
+  "saved_all": 34,
+  "saved_us": 3,
+  "countries": [
+    {
+      "code": "US",
+      "name_fa": "آمریکا",
+      "name_en": "United States",
+      "flag": "🇺🇸",
+      "count": 3,
+      "best_delay_ms": 863
+    },
+    {
+      "code": "DE",
+      "name_fa": "آلمان",
+      "name_en": "Germany",
+      "flag": "🇩🇪",
+      "count": 8,
+      "best_delay_ms": 670
+    },
+    {
+      "code": "NL",
+      "name_fa": "هلند",
+      "name_en": "Netherlands",
+      "flag": "🇳🇱",
+      "count": 6,
+      "best_delay_ms": 834
+    },
+    {
+      "code": "FI",
+      "name_fa": "فنلاند",
+      "name_en": "Finland",
+      "flag": "🇫🇮",
+      "count": 3,
+      "best_delay_ms": 881
+    },
+    {
+      "code": "FR",
+      "name_fa": "فرانسه",
+      "name_en": "France",
+      "flag": "🇫🇷",
+      "count": 2,
+      "best_delay_ms": 1172
+    },
+    {
+      "code": "XX",
+      "name_fa": "XX",
+      "name_en": "XX",
+      "flag": "🇽🇽",
+      "count": 4,
+      "best_delay_ms": 756
+    },
+    {
+      "code": "EE",
+      "name_fa": "استونی",
+      "name_en": "Estonia",
+      "flag": "🇪🇪",
+      "count": 2,
+      "best_delay_ms": 899
+    },
+    {
+      "code": "KZ",
+      "name_fa": "KZ",
+      "name_en": "KZ",
+      "flag": "🇰🇿",
+      "count": 1,
+      "best_delay_ms": 1091
+    },
+    {
+      "code": "NG",
+      "name_fa": "NG",
+      "name_en": "NG",
+      "flag": "🇳🇬",
+      "count": 1,
+      "best_delay_ms": 1092
+    },
+    {
+      "code": "IL",
+      "name_fa": "IL",
+      "name_en": "IL",
+      "flag": "🇮🇱",
+      "count": 1,
+      "best_delay_ms": 1317
+    },
+    {
+      "code": "CH",
+      "name_fa": "سوئیس",
+      "name_en": "Switzerland",
+      "flag": "🇨🇭",
+      "count": 1,
+      "best_delay_ms": 1365
+    },
+    {
+      "code": "SE",
+      "name_fa": "سوئد",
+      "name_en": "Sweden",
+      "flag": "🇸🇪",
+      "count": 1,
+      "best_delay_ms": 3637
+    },
+    {
+      "code": "ES",
+      "name_fa": "اسپانیا",
+      "name_en": "Spain",
+      "flag": "🇪🇸",
+      "count": 1,
+      "best_delay_ms": 5962
+    }
+  ]
+}
