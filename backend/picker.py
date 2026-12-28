@@ -285,10 +285,8 @@ def parse_trojan(uri: str, source_hint: str = "") -> dict | None:
             if not is_valid_reality_pbk(pbk) or not sni or not HEX_SID_RE.match(sid) or (len(sid) % 2 != 0):
                 return None
         remark = urllib.parse.unquote(p.fragment or "")
-        if not q.get("flow"):
-            score += 8  # Non-Vision configs also support ultra-fast Turbo Bridge chaining!
         us_hint, uk_hint = _detect_hints(remark, source_hint)
-        t_score = 28 if sec == "tls" else 38
+        t_score = 36 if sec == "tls" else 46
         if host.startswith(("104.", "172.64.", "172.65.", "172.66.", "172.67.", "162.159.", "188.114.")):
             t_score += 18
         return {
@@ -328,10 +326,8 @@ def parse_vmess(uri: str, source_hint: str = "") -> dict | None:
         if tls != "tls":
             return None
         remark = str(obj.get("ps", ""))
-        if not q.get("flow"):
-            score += 8  # Non-Vision configs also support ultra-fast Turbo Bridge chaining!
         us_hint, uk_hint = _detect_hints(remark, source_hint)
-        v_score = 18
+        v_score = 26
         if host.startswith(("104.", "172.64.", "172.65.", "172.66.", "172.67.", "162.159.", "188.114.")):
             v_score += 18
         return {
