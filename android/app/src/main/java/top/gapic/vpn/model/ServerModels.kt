@@ -234,8 +234,9 @@ object PersonalUriParser {
 
     private fun parseVmess(raw: String, customLabel: String?): ServerItem? {
         return try {
-            val payload = raw.removePrefix("vmess://").trim()
-            val decoded = String(Base64.decode(payload, Base64.DEFAULT or Base64.URL_SAFE), Charsets.UTF_8)
+            val cleaned = raw.removePrefix("vmess://").trim().replace(Regex("""\s+"""), "").replace('-', '+').replace('_', '/')
+            val padded = cleaned + "=".repeat((4 - (cleaned.length % 4)) % 4)
+            val decoded = String(Base64.decode(padded, Base64.DEFAULT), Charsets.UTF_8)
             val obj = JsonParser.parseString(decoded).asJsonObject
             val host = obj.get("add")?.asString?.trim().orEmpty()
             val port = obj.get("port")?.asInt ?: 0

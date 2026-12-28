@@ -326,6 +326,20 @@ object ServerRepository {
         val profileTitleHeader: String?
     )
 
+    private fun decodeFlexibleBase64(input: String): String {
+        val cleaned = input.replace(Regex("""\s+"""), "")
+            .replace('-', '+')
+            .replace('_', '/')
+        if (cleaned.isEmpty()) return ""
+        val pad = (4 - (cleaned.length % 4)) % 4
+        val padded = cleaned + "=".repeat(pad)
+        return try {
+            String(Base64.decode(padded, Base64.DEFAULT), Charsets.UTF_8)
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
     suspend fun importPersonalInput(
         rawInput: String,
         label: String? = null,
@@ -345,12 +359,7 @@ object ServerRepository {
                 val res = fetchUserSubscription(text)
                 foundUris.addAll(uriRegex.findAll(res.body).map { it.value })
                 if (foundUris.isEmpty()) {
-                    val cleaned = res.body.replace(Regex("""\s+"""), "")
-                    val decoded = try {
-                        String(Base64.decode(cleaned, Base64.DEFAULT or Base64.URL_SAFE), Charsets.UTF_8)
-                    } catch (_: Exception) {
-                        ""
-                    }
+                    val decoded = decodeFlexibleBase64(res.body)
                     foundUris.addAll(uriRegex.findAll(decoded).map { it.value })
                 }
                 subMeta = parseSubscriptionHeaders(text, res.userinfoHeader, res.profileTitleHeader, label)
@@ -434,14 +443,9 @@ object ServerRepository {
             !fallbackLabel.isNullOrBlank() -> fallbackLabel
             titleHeader.isNullOrBlank() -> "اشتراک VIP"
             titleHeader.startsWith("base64:", ignoreCase = true) -> {
-                try {
-                    String(
-                        Base64.decode(titleHeader.substringAfter(":").trim(), Base64.DEFAULT or Base64.URL_SAFE),
-                        Charsets.UTF_8
-                    ).trim().ifBlank { "اشتراک VIP" }
-                } catch (_: Exception) {
-                    "اشتراک VIP"
-                }
+                decodeFlexibleBase64(titleHeader.substringAfter(":").trim())
+                    .trim()
+                    .ifBlank { "اشتراک VIP" }
             }
             else -> titleHeader.trim()
         }
