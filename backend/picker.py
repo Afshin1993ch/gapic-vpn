@@ -230,6 +230,12 @@ def parse_vless(uri: str, source_hint: str = "") -> dict | None:
             score += 10
         if port == 443:
             score += 5
+        # Boost Iran-friendly clean SNIs and CDN-fronted IPs (Cloudflare/Fastly)
+        sni_val = (q.get("sni") or q.get("host") or "").lower()
+        if any(d in sni_val for d in ("apple.com", "microsoft.com", "google.com", "cloudflare.com", "samsung.com", "yahoo.com", "mozilla.org", "github.com", "amazon.com")):
+            score += 10
+        if host.startswith(("104.", "172.64.", "172.65.", "172.66.", "172.67.", "162.159.", "188.114.")):
+            score += 18  # Cloudflare anycast IP — very rarely IP-blocked in Iran
         us_hint, uk_hint = _detect_hints(remark, source_hint)
 
         return {
@@ -278,6 +284,9 @@ def parse_trojan(uri: str, source_hint: str = "") -> dict | None:
                 return None
         remark = urllib.parse.unquote(p.fragment or "")
         us_hint, uk_hint = _detect_hints(remark, source_hint)
+        t_score = 28 if sec == "tls" else 38
+        if host.startswith(("104.", "172.64.", "172.65.", "172.66.", "172.67.", "162.159.", "188.114.")):
+            t_score += 18
         return {
             "proto": "trojan",
             "uri": uri,
@@ -288,7 +297,7 @@ def parse_trojan(uri: str, source_hint: str = "") -> dict | None:
             "sec": sec,
             "params": q,
             "remark": remark,
-            "score": 28 if sec == "tls" else 38,
+            "score": t_score,
             "us_hint": us_hint,
             "uk_hint": uk_hint,
             "dedup_key": f"trojan|{host.lower()}|{port}|{pw}|{net}|{sec}|{q.get('sni','')}",
@@ -316,6 +325,9 @@ def parse_vmess(uri: str, source_hint: str = "") -> dict | None:
             return None
         remark = str(obj.get("ps", ""))
         us_hint, uk_hint = _detect_hints(remark, source_hint)
+        v_score = 18
+        if host.startswith(("104.", "172.64.", "172.65.", "172.66.", "172.67.", "162.159.", "188.114.")):
+            v_score += 18
         return {
             "proto": "vmess",
             "uri": uri,
@@ -333,7 +345,7 @@ def parse_vmess(uri: str, source_hint: str = "") -> dict | None:
                 "fp": str(obj.get("fp") or "chrome"),
             },
             "remark": remark,
-            "score": 18,
+            "score": v_score,
             "us_hint": us_hint,
             "uk_hint": uk_hint,
             "dedup_key": f"vmess|{host.lower()}|{port}|{uid.lower()}|{net}|{obj.get('path','')}",
@@ -964,9 +976,9 @@ async def main_async(args):
             html = await asyncio.to_thread(fetch_url, f"https://t.me/s/{ch_clean}", 9)
             html = html.replace("&amp;", "&").replace("<br/>", "\n").replace("<br>", "\n")
             found = extract_uris_from_text(html)
-            # Active Persian/Reality Telegram channels get strong priority boost
+            # Active Persian Telegram channels post Iran-tested working IPs — strong priority boost
             print(f"      + {len(found):4d} <- TG:@{ch_clean}")
-            return [(u, 32, "") for u in found]
+            return [(u, 45, "") for u in found]
         except Exception:
             return []
 

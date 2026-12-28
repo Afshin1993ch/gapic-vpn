@@ -22,8 +22,8 @@ android {
         applicationId = "top.gapic.vpn"
         minSdk = 24
         targetSdk = 35
-        versionCode = 3
-        versionName = "1.1.0"
+        versionCode = 4
+        versionName = "1.2.0"
 
         buildConfigField("String", "DEFAULT_SERVERS_URL", "\"$serversUrl\"")
         buildConfigField("String", "FALLBACK_SERVERS_URL", "\"$fallbackServersUrl\"")

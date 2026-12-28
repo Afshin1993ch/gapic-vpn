@@ -2,6 +2,7 @@ package top.gapic.vpn.data
 
 import android.content.Context
 import android.content.SharedPreferences
+import android.util.Log
 import com.google.gson.Gson
 import com.google.gson.reflect.TypeToken
 import kotlinx.coroutines.Dispatchers
@@ -30,6 +31,7 @@ import top.gapic.vpn.vpn.XrayCoreEnv
 import java.io.File
 import java.net.InetSocketAddress
 import java.net.Proxy
+import java.net.Socket
 import java.util.concurrent.TimeUnit
 
 object ServerRepository {
@@ -58,6 +60,9 @@ object ServerRepository {
 
     private val _isPinging = MutableStateFlow(false)
     val isPinging: StateFlow<Boolean> = _isPinging.asStateFlow()
+
+    private val _iranOpenIds = MutableStateFlow<Set<String>>(emptySet())
+    val iranOpenIds: StateFlow<Set<String>> = _iranOpenIds.asStateFlow()
 
     private val _lastSyncError = MutableStateFlow<String?>(null)
     val lastSyncError: StateFlow<String?> = _lastSyncError.asStateFlow()
@@ -167,6 +172,7 @@ object ServerRepository {
     fun getCandidatesForSelection(selectionCode: String, excludeServerId: String? = null): List<ServerItem> {
         val all = _payload.value?.servers.orEmpty()
         val pings = _localPings.value
+        val openSet = _iranOpenIds.value
         val base = when (selectionCode) {
             "AUTO" -> all
             "CUSTOM" -> _personalServers.value
@@ -178,7 +184,8 @@ object ServerRepository {
             compareByDescending<ServerItem> { srv ->
                 val p = pings[srv.id]
                 val localReachBonus = when {
-                    p != null && p > 0 -> 1000.0 - (p.coerceAtMost(2000L) / 4.0)
+                    p != null && p > 0 -> 2000.0 - (p.coerceAtMost(2000L) / 3.0)
+                    srv.id in openSet -> 900.0
                     p != null && p < 0 -> -5000.0
                     else -> 0.0
                 }
@@ -292,42 +299,109 @@ object ServerRepository {
         return list.distinct()
     }
 
-    suspend fun measureRealPing(server: ServerItem, timeoutMs: Long = 6000L): Long = withContext(Dispatchers.IO) {
+    /**
+     * Ultra-fast direct TCP handshake test from the user's real Iranian network (~1.5s across 100 servers).
+     */
+    private fun tcpProbeOnce(host: String, port: Int, timeoutMs: Int = 1500): Long {
+        val start = System.currentTimeMillis()
+        val socket = Socket()
+        return try {
+            socket.connect(InetSocketAddress(host, port), timeoutMs)
+            (System.currentTimeMillis() - start).coerceAtLeast(1L)
+        } catch (_: Exception) {
+            -1L
+        } finally {
+            try {
+                socket.close()
+            } catch (_: Exception) {
+            }
+        }
+    }
+
+    /**
+     * Stage-1 parallel TCP scan across ALL servers to filter out Iran-IP-blocked nodes in ~1.5 seconds.
+     */
+    suspend fun scanTcpReachableServers(servers: List<ServerItem>): List<Pair<ServerItem, Long>> = withContext(Dispatchers.IO) {
+        if (servers.isEmpty()) return@withContext emptyList()
+        val sem = Semaphore(28)
+        val results = coroutineScope {
+            servers.map { srv ->
+                async {
+                    sem.withPermit {
+                        val ms = tcpProbeOnce(srv.host, srv.port, 1600)
+                        srv to ms
+                    }
+                }
+            }.awaitAll()
+        }
+        val reachable = results.filter { it.second > 0L }.sortedWith(
+            compareBy<Pair<ServerItem, Long>> { it.second }
+                .thenByDescending { it.first.qualityScore }
+        )
+        val failedIds = results.filter { it.second < 0L }.map { it.first.id }
+        val openIds = reachable.map { it.first.id }.toSet()
+        _iranOpenIds.update { it + openIds - failedIds.toSet() }
+        if (failedIds.isNotEmpty()) {
+            _localPings.update { cur ->
+                val m = cur.toMutableMap()
+                failedIds.forEach { id -> if (m[id] == null) m[id] = -1L }
+                m
+            }
+        }
+        Log.i("GapicVPN", "Iran TCP scan: ${reachable.size}/${servers.size} servers reachable from this ISP")
+        reachable
+    }
+
+    suspend fun measureRealPing(server: ServerItem, timeoutMs: Long = 6500L): Long = withContext(Dispatchers.IO) {
         try {
             XrayCoreEnv.ensureInit(appContext)
             val resolvedIps = XrayConfigBuilder.resolveHostIps(server.host)
             val probeJson = XrayConfigBuilder.buildDelayProbeConfig(server, resolvedIps)
+            // Plain HTTP generate_204 inside the encrypted VLESS/Reality tunnel avoids Android CA issues and saves 1 RTT
             val ms = withTimeoutOrNull(timeoutMs) {
-                Libv2ray.measureOutboundDelay(probeJson, "https://www.gstatic.com/generate_204")
+                Libv2ray.measureOutboundDelay(probeJson, "http://www.gstatic.com/generate_204")
             } ?: -1L
             val result = if (ms > 0) ms else -1L
+            if (result > 0) {
+                Log.i("GapicVPN", "RealPing OK: ${server.countryCode} ${server.name} (${server.host}:${server.port}) = ${result}ms")
+                _iranOpenIds.update { it + server.id }
+            } else {
+                Log.w("GapicVPN", "RealPing TIMEOUT/FAIL: ${server.countryCode} ${server.name} (${server.host}:${server.port})")
+            }
             _localPings.update { it + (server.id to result) }
             result
-        } catch (_: Exception) {
+        } catch (e: Exception) {
+            Log.w("GapicVPN", "RealPing ERR [${server.countryCode} ${server.host}:${server.port}]: ${e.message}")
             _localPings.update { it + (server.id to -1L) }
             -1L
         }
     }
 
     /**
-     * Tests top servers for each country (plus personal servers) directly from the phone's Iranian internet.
+     * 2-Stage Smart Iran Scan:
+     *   Stage 1: Parallel TCP scan across ALL servers (~1.5s) to drop IP-blocked nodes immediately.
+     *   Stage 2: Real Xray HTTP-204 test on the top Iran-TCP-open servers of EVERY reachable country!
      */
     suspend fun pingAllRepresentativeServers() = withContext(Dispatchers.IO) {
         if (!_isPinging.compareAndSet(false, true)) return@withContext
         try {
-            val servers = _payload.value?.servers.orEmpty()
-            val byCountry = servers.groupBy { it.countryCode }
-            val sample = mutableListOf<ServerItem>()
-            sample.addAll(_personalServers.value)
+            val allServers = _personalServers.value + _payload.value?.servers.orEmpty()
+            if (allServers.isEmpty()) return@withContext
+
+            val tcpOpen = scanTcpReachableServers(allServers)
+            val byCountry = tcpOpen.groupBy { it.first.countryCode }
+            val toRealPing = mutableListOf<ServerItem>()
+            toRealPing.addAll(_personalServers.value)
             byCountry.values.forEach { list ->
-                sample.addAll(list.take(2))
+                toRealPing.addAll(list.take(3).map { it.first })
             }
+
             val sem = Semaphore(4)
             coroutineScope {
-                sample.distinctBy { it.id }.map { srv ->
+                toRealPing.distinctBy { it.id }.map { srv ->
                     async {
                         sem.withPermit {
-                            measureRealPing(srv, 5500L)
+                            measureRealPing(srv, 6500L)
                         }
                     }
                 }.awaitAll()
@@ -338,33 +412,46 @@ object ServerRepository {
     }
 
     /**
-     * Tests candidate servers in parallel from the user's real internet and returns the fastest live one.
+     * 2-Stage Smart Connect Selector:
+     *   Stage 1: Scans ALL candidates in the selected country (or ALL 100 servers for AUTO) via fast TCP (~1.5s).
+     *   Stage 2: Real Xray delay test on top 10 Iran-TCP-open servers, returning the fastest verified working node!
      */
     suspend fun findFastestWorkingServer(
         candidates: List<ServerItem>,
-        maxCandidates: Int = 8
+        maxCandidates: Int = 10
     ): Pair<ServerItem, Long>? = withContext(Dispatchers.IO) {
-        val pool = candidates.take(maxCandidates)
-        if (pool.isEmpty()) return@withContext null
+        if (candidates.isEmpty()) return@withContext null
+
+        // Stage 1: Filter ALL candidates by real Iran TCP reachability first (~1.5s!)
+        val tcpOpen = scanTcpReachableServers(candidates)
+        val probePool = if (tcpOpen.isNotEmpty()) {
+            tcpOpen.take(maxCandidates).map { it.first }
+        } else {
+            candidates.take(maxCandidates)
+        }
+
+        // Stage 2: Real Xray end-to-end 204 test ONLY on Iran-reachable servers
         val sem = Semaphore(4)
         val results = coroutineScope {
-            pool.map { srv ->
+            probePool.map { srv ->
                 async {
                     sem.withPermit {
-                        val ms = measureRealPing(srv, 5000L)
+                        val ms = measureRealPing(srv, 6000L)
                         srv to ms
                     }
                 }
             }.awaitAll()
         }
+
         // Pick best server balancing low real Iran ping + high backend speed/quality
         results
             .filter { it.second > 0L }
             .maxByOrNull { (srv, pingMs) ->
-                val pingScore = (2000.0 - pingMs.coerceAtMost(2000L)) / 20.0
+                val pingScore = (2000.0 - pingMs.coerceAtMost(2000L)) / 18.0
                 val bwScore = srv.speedMbps.coerceAtMost(80.0) * 1.4
                 val qScore = srv.qualityScore.toDouble()
                 pingScore + bwScore + qScore
             }
+            ?: tcpOpen.firstOrNull()?.let { it.first to it.second }
     }
 }

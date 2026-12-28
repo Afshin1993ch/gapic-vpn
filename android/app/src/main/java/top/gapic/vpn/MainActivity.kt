@@ -198,6 +198,7 @@ private fun GapicVpnScreen(
     val payload by ServerRepository.payload.collectAsStateWithLifecycle()
     val personalServers by ServerRepository.personalServers.collectAsStateWithLifecycle()
     val localPings by ServerRepository.localPings.collectAsStateWithLifecycle()
+    val iranOpenIds by ServerRepository.iranOpenIds.collectAsStateWithLifecycle()
     val isRefreshing by ServerRepository.isRefreshing.collectAsStateWithLifecycle()
     val isPinging by ServerRepository.isPinging.collectAsStateWithLifecycle()
     val lastSyncError by ServerRepository.lastSyncError.collectAsStateWithLifecycle()
@@ -208,10 +209,15 @@ private fun GapicVpnScreen(
     var showSettingsDialog by remember { mutableStateOf(false) }
     var elapsedSeconds by remember { mutableLongStateOf(0L) }
 
-    // Live foreground auto-refresh every N minutes (default 5 min) while app is open
+    // Live foreground auto-refresh + automatic 2-stage Iran reachability scan on startup
     LaunchedEffect(Unit) {
+        var didInitialScan = false
         while (true) {
             ServerRepository.refreshServers()
+            if (!didInitialScan && VpnStateHolder.state.value.status == ConnectionStatus.DISCONNECTED) {
+                didInitialScan = true
+                ServerRepository.pingAllRepresentativeServers()
+            }
             val mins = ServerRepository.getRefreshIntervalMinutes().coerceAtLeast(5L)
             delay(mins * 60_000L)
         }
@@ -229,9 +235,41 @@ private fun GapicVpnScreen(
         }
     }
 
-    val countries = payload?.countries.orEmpty()
     val allServers = payload?.servers.orEmpty()
-    val serversByCountry = remember(allServers) { allServers.groupBy { it.countryCode } }
+    val serversByCountry = remember(allServers, localPings, iranOpenIds) {
+        allServers.groupBy { it.countryCode }.mapValues { (_, list) ->
+            list.sortedWith(
+                compareByDescending<ServerItem> { srv ->
+                    val p = localPings[srv.id]
+                    when {
+                        p != null && p > 0 -> 2000.0 - (p.coerceAtMost(2000L) / 2.0)
+                        srv.id in iranOpenIds -> 900.0
+                        p != null && p < 0 -> -5000.0
+                        else -> srv.qualityScore.toDouble()
+                    }
+                }
+            )
+        }
+    }
+    // Sort countries so countries verified OPEN on the user's Iranian ISP automatically jump to the top!
+    val countries = remember(payload, localPings, iranOpenIds, serversByCountry) {
+        val raw = payload?.countries.orEmpty()
+        raw.sortedWith(
+            compareByDescending<CountrySummary> { c ->
+                val list = serversByCountry[c.code].orEmpty()
+                val greenCount = list.count { (localPings[it.id] ?: 0L) > 0L }
+                val tcpOpenCount = list.count { it.id in iranOpenIds }
+                when {
+                    greenCount > 0 -> 2000 + greenCount * 10
+                    tcpOpenCount > 0 -> 1000 + tcpOpenCount * 5
+                    else -> 0
+                }
+            }.thenBy { c ->
+                val list = serversByCountry[c.code].orEmpty()
+                list.mapNotNull { localPings[it.id] }.filter { it > 0L }.minOrNull() ?: (c.bestDelayMs.toLong() + 10000L)
+            }
+        )
+    }
 
     Scaffold(
         containerColor = BgMidnight,
@@ -372,6 +410,7 @@ private fun GapicVpnScreen(
                         country = country,
                         servers = countryServers,
                         localPings = localPings,
+                        iranOpenCount = countryServers.count { it.id in iranOpenIds || (localPings[it.id] ?: 0L) > 0L },
                         bestLocalPing = bestLocalPing,
                         isSelected = isSelected,
                         isExpanded = isExpanded,
@@ -825,6 +864,7 @@ private fun CountryAccordionCard(
     country: CountrySummary,
     servers: List<ServerItem>,
     localPings: Map<String, Long>,
+    iranOpenCount: Int,
     bestLocalPing: Long?,
     isSelected: Boolean,
     isExpanded: Boolean,
@@ -872,10 +912,13 @@ private fun CountryAccordionCard(
                     } else {
                         ""
                     }
+                    val openHint = if (iranOpenCount > 0) "$iranOpenCount سرور باز" else "${country.count} سرور"
                     Text(
-                        text = "${country.count} سرور تست‌شده$speedHint",
-                        color = TextSecondary,
-                        fontSize = 12.sp
+                        text = "$openHint$speedHint",
+                        color = if (iranOpenCount > 0) AccentEmerald else TextSecondary,
+                        fontSize = 12.sp,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                 }
 
@@ -939,18 +982,20 @@ private fun CountryAccordionCard(
                                     text = buildString {
                                         append(srv.protoLabel)
                                         if (srv.speedMbps > 0.0) {
-                                            append(" · ⚡ ")
-                                            append(String.format(Locale.US, "%.1f", srv.speedMbps))
+                                            append(" · ")
+                                            append(String.format(Locale.US, "%.0f", srv.speedMbps))
                                             append(" Mbps")
                                         }
                                         if (srv.isResidential) {
-                                            append(" · آی‌پی مسکونی")
+                                            append(" · مسکونی")
                                         } else if (srv.cleanIp) {
                                             append(" · تمیز")
                                         }
                                     },
                                     color = TextSecondary,
-                                    fontSize = 11.sp
+                                    fontSize = 11.sp,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
                                 )
                             }
                             PingPill(

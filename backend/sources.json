@@ -33,15 +33,15 @@
     "VlessConfig"
   ],
   "settings": {
-    "max_tcp_candidates": 1100,
-    "max_xray_candidates": 540,
-    "top_count": 60,
-    "top_us_count": 18,
-    "max_per_country": 12,
+    "max_tcp_candidates": 1400,
+    "max_xray_candidates": 720,
+    "top_count": 100,
+    "top_us_count": 30,
+    "max_per_country": 18,
     "tcp_timeout_sec": 2.0,
     "xray_timeout_sec": 5.0,
-    "speedtest_bytes": 393216,
-    "speedtest_timeout_sec": 6.0,
+    "speedtest_bytes": 327680,
+    "speedtest_timeout_sec": 5.5,
     "min_speed_mbps": 0.4
   }
 }
