@@ -1,8 +1,13 @@
-name: Update VPN Servers (Every 30m)
+name: Update VPN Servers (Fast Pro Pipeline)
 
 on:
   schedule:
-    - cron: '*/30 * * * *'
+    - cron: '*/5 * * * *'
+  push:
+    branches: [ main ]
+    paths:
+      - 'backend/**'
+      - '.github/workflows/update-servers.yml'
   workflow_dispatch:
 
 permissions:
@@ -24,17 +29,24 @@ jobs:
         with:
           python-version: '3.12'
 
-      - name: Run real Xray end-to-end server picker
+      - name: Run 4-stage Xray speed + ping + IP cleanliness picker
         run: python3 backend/picker.py --download-xray
 
-      - name: Commit updated servers.json and subscriptions
+      - name: Publish zero-bloat live feed to 'data' branch
         run: |
+          TMP_OUT=$(mktemp -d)
+          cp -r output/* "$TMP_OUT/"
           git config user.name "gapic-vpn-bot"
           git config user.email "bot@users.noreply.github.com"
-          git add output/servers.json output/best_all.txt output/sub_all.txt output/best_us.txt output/sub_us.txt output/report.json
-          if git diff --cached --quiet; then
-            echo "No changes to commit."
-          else
-            git commit -m "chore: auto-update verified servers ($(date -u +'%Y-%m-%d %H:%M UTC'))"
-            git push
-          fi
+          git checkout --orphan data-live
+          git rm -rf . >/dev/null 2>&1 || true
+          mkdir -p output
+          cp -r "$TMP_OUT"/* output/
+          git add output/
+          git commit -m "chore: live speed-tested servers ($(date -u +'%Y-%m-%d %H:%M UTC'))"
+          git push -f origin data-live:data
+          rm -rf "$TMP_OUT"
+          # Purge jsDelivr CDN cache so Iranian users get fresh list in ~27ms
+          curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/output/servers.json" || true
+          curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/output/sub_all.txt" || true
+          curl -fsS "https://purge.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/output/sub_us.txt" || true

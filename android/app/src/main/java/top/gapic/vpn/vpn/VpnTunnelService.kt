@@ -40,16 +40,25 @@ class VpnTunnelService : VpnService() {
         const val ACTION_DISCONNECT = "top.gapic.vpn.action.DISCONNECT"
         const val EXTRA_SERVER_JSON = "extra_server_json"
         const val EXTRA_COUNTRY_CODE = "extra_country_code"
+        const val EXTRA_EXCLUDE_SERVER_ID = "extra_exclude_server_id"
 
         const val CHANNEL_ID = "gapic_vpn_channel"
         private const val NOTIFICATION_ID = 1001
 
-        fun startConnect(context: Context, countryCode: String = "AUTO", specificServer: ServerItem? = null) {
+        fun startConnect(
+            context: Context,
+            countryCode: String = "AUTO",
+            specificServer: ServerItem? = null,
+            excludeServerId: String? = null
+        ) {
             val intent = Intent(context, VpnTunnelService::class.java).apply {
                 action = ACTION_CONNECT
                 putExtra(EXTRA_COUNTRY_CODE, countryCode)
                 if (specificServer != null) {
                     putExtra(EXTRA_SERVER_JSON, Gson().toJson(specificServer))
+                }
+                if (excludeServerId != null) {
+                    putExtra(EXTRA_EXCLUDE_SERVER_ID, excludeServerId)
                 }
             }
             if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
@@ -74,6 +83,7 @@ class VpnTunnelService : VpnService() {
     private var tunInterface: ParcelFileDescriptor? = null
     private var connectJob: Job? = null
     private var statsJob: Job? = null
+    private var autoSyncJob: Job? = null
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
 
     private val coreCallback = object : CoreCallbackHandler {
@@ -97,10 +107,11 @@ class VpnTunnelService : VpnService() {
             ACTION_CONNECT -> {
                 val specificJson = intent.getStringExtra(EXTRA_SERVER_JSON)
                 val countryCode = intent.getStringExtra(EXTRA_COUNTRY_CODE) ?: "AUTO"
+                val excludeId = intent.getStringExtra(EXTRA_EXCLUDE_SERVER_ID)
                 startForegroundCompat(buildNotification("در حال اتصال...", "انتخاب بهترین سرور"))
                 connectJob?.cancel()
                 connectJob = serviceScope.launch {
-                    connectFlow(countryCode, specificJson)
+                    connectFlow(countryCode, specificJson, excludeId)
                 }
                 return START_STICKY
             }
@@ -111,7 +122,7 @@ class VpnTunnelService : VpnService() {
         }
     }
 
-    private suspend fun connectFlow(countryCode: String, specificJson: String?) {
+    private suspend fun connectFlow(countryCode: String, specificJson: String?, excludeServerId: String? = null) {
         try {
             stopCoreOnly()
             XrayCoreEnv.ensureInit(applicationContext)
@@ -129,10 +140,10 @@ class VpnTunnelService : VpnService() {
 
             if (chosenServer == null) {
                 VpnStateHolder.setConnecting("در حال بررسی لیست سرورها...")
-                var candidates = ServerRepository.getCandidatesForSelection(countryCode)
+                var candidates = ServerRepository.getCandidatesForSelection(countryCode, excludeServerId)
                 if (candidates.isEmpty()) {
                     ServerRepository.refreshServers()
-                    candidates = ServerRepository.getCandidatesForSelection(countryCode)
+                    candidates = ServerRepository.getCandidatesForSelection(countryCode, excludeServerId)
                 }
                 if (candidates.isEmpty()) {
                     disconnectAndStop("هیچ سرور فعالی برای این کشور پیدا نشد. لطفاً لیست را به‌روزرسانی کنید.")
@@ -140,13 +151,12 @@ class VpnTunnelService : VpnService() {
                 }
 
                 VpnStateHolder.setConnecting("در حال تست سریع‌ترین سرور از اینترنت شما...")
-                updateNotification("در حال انتخاب سرور...", "تست واقعی پینگ روی ${candidates.take(8).size} سرور")
-                val best = ServerRepository.findFastestWorkingServer(candidates, maxCandidates = 8)
+                updateNotification("در حال انتخاب سرور...", "تست واقعی پینگ روی ${candidates.take(10).size} سرور")
+                val best = ServerRepository.findFastestWorkingServer(candidates, maxCandidates = 10)
                 if (best != null) {
                     chosenServer = best.first
                     measuredPing = best.second
                 } else {
-                    // Fallback to top backend-verified candidate if probe failed transiently
                     chosenServer = candidates.first()
                     measuredPing = chosenServer.delayMs.takeIf { it > 0 }?.toLong()
                 }
@@ -206,15 +216,7 @@ class VpnTunnelService : VpnService() {
                 "${server.protoLabel}${measuredPing?.let { " · ${it}ms" } ?: ""}"
             )
             startStatsLoop(server)
-            // Silently refresh server list through the active VPN tunnel if list is older than 15 min
-            serviceScope.launch {
-                val lastEpoch = ServerRepository.payload.value?.updatedEpoch ?: 0L
-                val ageMin = (System.currentTimeMillis() / 1000L - lastEpoch) / 60L
-                if (ageMin >= 15L) {
-                    delay(2000L)
-                    ServerRepository.refreshServers()
-                }
-            }
+            startLiveAutoRefreshLoop()
         } catch (e: Exception) {
             disconnectAndStop("خطای اتصال: ${e.message ?: e.javaClass.simpleName}")
         }
@@ -298,9 +300,27 @@ class VpnTunnelService : VpnService() {
         }
     }
 
+    private fun startLiveAutoRefreshLoop() {
+        autoSyncJob?.cancel()
+        autoSyncJob = serviceScope.launch {
+            delay(3000L)
+            while (isActive) {
+                val intervalMin = ServerRepository.getRefreshIntervalMinutes().coerceAtLeast(5L)
+                val lastEpoch = ServerRepository.payload.value?.updatedEpoch ?: 0L
+                val ageMin = (System.currentTimeMillis() / 1000L - lastEpoch) / 60L
+                if (ageMin >= intervalMin) {
+                    ServerRepository.refreshServers()
+                }
+                delay(intervalMin * 60_000L)
+            }
+        }
+    }
+
     private fun stopCoreOnly() {
         statsJob?.cancel()
         statsJob = null
+        autoSyncJob?.cancel()
+        autoSyncJob = null
         unregisterNetworkCallback()
 
         val ctrl = coreController

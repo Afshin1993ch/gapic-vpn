@@ -8,11 +8,11 @@ plugins {
 
 val serversUrl: String = (project.findProperty("SERVERS_URL") as String?)
     ?.takeIf { it.isNotBlank() }
-    ?: "https://raw.githubusercontent.com/Afshin1993ch/gapic-vpn/main/output/servers.json"
+    ?: "https://raw.githubusercontent.com/Afshin1993ch/gapic-vpn/data/output/servers.json"
 
 val fallbackServersUrl: String = (project.findProperty("FALLBACK_SERVERS_URL") as String?)
     ?.takeIf { it.isNotBlank() }
-    ?: "https://cdn.jsdelivr.net/gh/Afshin1993ch/gapic-vpn@main/output/servers.json"
+    ?: "https://cdn.jsdelivr.net/gh/Afshin1993ch/gapic-vpn@data/output/servers.json"
 
 android {
     namespace = "top.gapic.vpn"
@@ -22,8 +22,8 @@ android {
         applicationId = "top.gapic.vpn"
         minSdk = 24
         targetSdk = 35
-        versionCode = 2
-        versionName = "1.0.1"
+        versionCode = 3
+        versionName = "1.1.0"
 
         buildConfigField("String", "DEFAULT_SERVERS_URL", "\"$serversUrl\"")
         buildConfigField("String", "FALLBACK_SERVERS_URL", "\"$fallbackServersUrl\"")

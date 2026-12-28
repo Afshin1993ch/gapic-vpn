@@ -1,15 +1,10 @@
 #!/usr/bin/env python3
 """
-Gapic VPN Backend Picker
-Collects, filters, and truly end-to-end tests public V2Ray/Xray configs
-from live GitHub feeds and public Telegram channels using Xray-core 26.x.
-Exports:
-  - output/servers.json   (structured country-grouped DB + validated Xray outbounds for Android app)
-  - output/best_all.txt   (plain URIs)
-  - output/sub_all.txt    (Base64 subscription for v2rayN / Happ / v2rayNG)
-  - output/best_us.txt    (verified US URIs)
-  - output/sub_us.txt     (verified US Base64 subscription)
-  - output/report.json    (summary stats)
+Gapic VPN Pro Backend Picker (4-Stage Quality Engine)
+Stage 1: Parallel collection from curated GitHub + 15 active Telegram V2Ray channels + async TCP probe.
+Stage 2: Real Xray 26.x double-request connectivity + steady-state latency test (Google generate_204).
+Stage 3: Real download bandwidth test (Mbps) through Xray (512 KB payload via Cloudflare/CacheFly).
+Stage 4: Real exit IP geo + cleanliness/residential/ISP verification (ip-api.com) + composite 0-100 quality score.
 """
 
 import argparse
@@ -68,7 +63,6 @@ COUNTRY_INFO = {
     "NO": ("🇳🇴", "نروژ", "Norway"),
     "IE": ("🇮🇪", "ایرلند", "Ireland"),
     "AE": ("🇦🇪", "امارات", "UAE"),
-    "RU": ("🇷🇺", "روسیه", "Russia"),
     "UA": ("🇺🇦", "اوکراین", "Ukraine"),
     "RO": ("🇷🇴", "رومانی", "Romania"),
     "CZ": ("🇨🇿", "چک", "Czechia"),
@@ -91,7 +85,10 @@ COUNTRY_INFO = {
     "GR": ("🇬🇷", "یونان", "Greece"),
     "TW": ("🇹🇼", "تایوان", "Taiwan"),
     "MY": ("🇲🇾", "مالزی", "Malaysia"),
+    "SA": ("🇸🇦", "عربستان", "Saudi Arabia"),
 }
+
+BLOCKED_EXIT_COUNTRIES = {"IR", "CN", "KP", "TM"}
 
 
 def country_meta(cc: str) -> tuple[str, str, str]:
@@ -120,15 +117,14 @@ def safe_b64decode(text: str) -> str:
     if not cleaned:
         return ""
     cleaned = cleaned.replace("-", "+").replace("_", "/")
-    pad = (-len(cleaned)) % 4
-    cleaned += "=" * pad
+    cleaned += "=" * ((-len(cleaned)) % 4)
     try:
         return base64.b64decode(cleaned).decode("utf-8", errors="ignore")
     except Exception:
         return ""
 
 
-def fetch_url(url: str, timeout: int = 12) -> str:
+def fetch_url(url: str, timeout: int = 10) -> str:
     req = urllib.request.Request(
         url,
         headers={
@@ -171,17 +167,6 @@ def is_private_or_bad_host(host: str) -> bool:
         return False
 
 
-def parse_config(uri: str, source_hint: str = "") -> dict | None:
-    uri = uri.strip()
-    if uri.startswith("vless://"):
-        return parse_vless(uri, source_hint)
-    if uri.startswith("trojan://"):
-        return parse_trojan(uri, source_hint)
-    if uri.startswith("vmess://"):
-        return parse_vmess(uri, source_hint)
-    return None
-
-
 def _detect_hints(remark: str, source_hint: str) -> tuple[bool, bool]:
     us_hint = (
         source_hint == "US"
@@ -192,6 +177,17 @@ def _detect_hints(remark: str, source_hint: str) -> tuple[bool, bool]:
         or bool(re.search(r"🇬🇧|\bUK\b|\bGB\b|United.?Kingdom|London|England", remark, re.I))
     )
     return us_hint, uk_hint
+
+
+def parse_config(uri: str, source_hint: str = "") -> dict | None:
+    uri = uri.strip()
+    if uri.startswith("vless://"):
+        return parse_vless(uri, source_hint)
+    if uri.startswith("trojan://"):
+        return parse_trojan(uri, source_hint)
+    if uri.startswith("vmess://"):
+        return parse_vmess(uri, source_hint)
+    return None
 
 
 def parse_vless(uri: str, source_hint: str = "") -> dict | None:
@@ -225,7 +221,7 @@ def parse_vless(uri: str, source_hint: str = "") -> dict | None:
         remark = urllib.parse.unquote(p.fragment or "")
         score = 0
         if sec == "reality":
-            score += 40
+            score += 45
         elif sec == "tls":
             score += 25
         if net in ("tcp", "xhttp", "grpc"):
@@ -292,7 +288,7 @@ def parse_trojan(uri: str, source_hint: str = "") -> dict | None:
             "sec": sec,
             "params": q,
             "remark": remark,
-            "score": 28 if sec == "tls" else 35,
+            "score": 28 if sec == "tls" else 38,
             "us_hint": us_hint,
             "uk_hint": uk_hint,
             "dedup_key": f"trojan|{host.lower()}|{port}|{pw}|{net}|{sec}|{q.get('sni','')}",
@@ -363,10 +359,7 @@ def build_xray_outbound(cfg: dict, tag: str = "proxy") -> dict | None:
                 fp = "chrome"
             alpn_raw = q.get("alpn", "")
             alpn = [a.strip() for a in urllib.parse.unquote(alpn_raw).split(",") if a.strip() in ("h2", "http/1.1", "h3")] if alpn_raw else None
-            tls_set: dict = {
-                "serverName": sni,
-                "fingerprint": fp,
-            }
+            tls_set: dict = {"serverName": sni, "fingerprint": fp}
             if alpn:
                 tls_set["alpn"] = alpn
             stream["tlsSettings"] = tls_set
@@ -433,11 +426,7 @@ def build_xray_outbound(cfg: dict, tag: str = "proxy") -> dict | None:
             return {
                 "tag": tag,
                 "protocol": "trojan",
-                "settings": {
-                    "address": host,
-                    "port": port,
-                    "password": cfg["password"],
-                },
+                "settings": {"address": host, "port": port, "password": cfg["password"]},
                 "streamSettings": stream,
             }
 
@@ -445,12 +434,7 @@ def build_xray_outbound(cfg: dict, tag: str = "proxy") -> dict | None:
             return {
                 "tag": tag,
                 "protocol": "vmess",
-                "settings": {
-                    "address": host,
-                    "port": port,
-                    "id": cfg["uid"],
-                    "security": "auto",
-                },
+                "settings": {"address": host, "port": port, "id": cfg["uid"], "security": "auto"},
                 "streamSettings": stream,
             }
     except Exception:
@@ -505,7 +489,12 @@ def find_free_ports(count: int) -> list[int]:
     return ports
 
 
-async def http_proxy_get(local_port: int, target_url: str, timeout: float) -> tuple[int | None, float | None, str]:
+async def http_proxy_get(
+    local_port: int,
+    target_url: str,
+    timeout: float,
+    max_bytes: int = 16384,
+) -> tuple[int | None, float | None, bytes]:
     parsed = urllib.parse.urlsplit(target_url)
     host = parsed.hostname or ""
     t0 = time.perf_counter()
@@ -522,24 +511,39 @@ async def http_proxy_get(local_port: int, target_url: str, timeout: float) -> tu
         ).encode("ascii")
         writer.write(req)
         await writer.drain()
+
         chunks = []
         total_len = 0
+        header_done = False
+        body_bytes = 0
+        body_start_t = None
         deadline = time.perf_counter() + timeout
-        while total_len < 16384:
+
+        while total_len < max_bytes:
             rem = deadline - time.perf_counter()
             if rem <= 0:
                 break
             try:
-                part = await asyncio.wait_for(reader.read(4096), timeout=rem)
+                part = await asyncio.wait_for(reader.read(32768), timeout=rem)
             except asyncio.TimeoutError:
                 break
             if not part:
                 break
             chunks.append(part)
             total_len += len(part)
-            if total_len >= 12 and target_url.endswith("generate_204") and b"\r\n\r\n" in b"".join(chunks):
-                break
-        ms = (time.perf_counter() - t0) * 1000.0
+            if not header_done:
+                joined = b"".join(chunks)
+                sep = joined.find(b"\r\n\r\n")
+                if sep != -1:
+                    header_done = True
+                    body_start_t = time.perf_counter()
+                    body_bytes = len(joined) - (sep + 4)
+                    if target_url.endswith("generate_204"):
+                        break
+            else:
+                body_bytes += len(part)
+
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
         writer.close()
         try:
             await writer.wait_closed()
@@ -547,15 +551,136 @@ async def http_proxy_get(local_port: int, target_url: str, timeout: float) -> tu
             pass
         raw = b"".join(chunks)
         if not raw:
-            return None, None, ""
-        text = raw.decode("utf-8", errors="ignore")
-        first_line = text.split("\r\n", 1)[0]
+            return None, None, b""
+        sep = raw.find(b"\r\n\r\n")
+        head = raw[:sep] if sep != -1 else raw
+        body = raw[sep + 4 :] if sep != -1 else b""
+        first_line = head.split(b"\r\n", 1)[0].decode("ascii", errors="ignore")
         parts = first_line.split(" ")
         status = int(parts[1]) if len(parts) >= 2 and parts[1].isdigit() else None
-        body = text.split("\r\n\r\n", 1)[1] if "\r\n\r\n" in text else ""
-        return status, round(ms, 1), body
+        return status, round(elapsed_ms, 1), body
     except Exception:
-        return None, None, ""
+        return None, None, b""
+
+
+async def measure_bandwidth_mbps(
+    local_port: int,
+    payload_bytes: int,
+    timeout: float,
+) -> float:
+    """Measures real download throughput (Mbps) through the Xray local HTTP proxy."""
+    test_urls = [
+        f"http://speed.cloudflare.com/__down?bytes={payload_bytes}",
+        "http://cachefly.cachefly.net/1mb.test",
+        "http://dl.google.com/dl/android/studio/ide-zips/2024.1.1.11/android-studio-2024.1.1.11-linux.tar.gz",
+    ]
+    range_end = max(payload_bytes - 1, 65535)
+    for url in test_urls:
+        parsed = urllib.parse.urlsplit(url)
+        host = parsed.hostname or ""
+        try:
+            reader, writer = await asyncio.wait_for(
+                asyncio.open_connection("127.0.0.1", local_port),
+                timeout=min(timeout, 3.5),
+            )
+            req = (
+                f"GET {url} HTTP/1.1\r\n"
+                f"Host: {host}\r\n"
+                f"Range: bytes=0-{range_end}\r\n"
+                f"User-Agent: Mozilla/5.0\r\n"
+                f"Connection: close\r\n\r\n"
+            ).encode("ascii")
+            writer.write(req)
+            await writer.drain()
+
+            buf = bytearray()
+            header_done = False
+            body_len = 0
+            t_body_start = None
+            deadline = time.perf_counter() + timeout
+
+            while body_len < payload_bytes:
+                rem = deadline - time.perf_counter()
+                if rem <= 0:
+                    break
+                try:
+                    part = await asyncio.wait_for(reader.read(65536), timeout=rem)
+                except asyncio.TimeoutError:
+                    break
+                if not part:
+                    break
+                if not header_done:
+                    buf.extend(part)
+                    sep = buf.find(b"\r\n\r\n")
+                    if sep != -1:
+                        first_line = bytes(buf[:sep]).split(b"\r\n", 1)[0].decode("ascii", errors="ignore")
+                        sp = first_line.split(" ")
+                        st = int(sp[1]) if len(sp) >= 2 and sp[1].isdigit() else 0
+                        if st not in (200, 206):
+                            break
+                        header_done = True
+                        t_body_start = time.perf_counter()
+                        body_len = len(buf) - (sep + 4)
+                else:
+                    body_len += len(part)
+
+            t_end = time.perf_counter()
+            writer.close()
+            try:
+                await writer.wait_closed()
+            except Exception:
+                pass
+
+            if header_done and t_body_start is not None and body_len >= 32768:
+                dt = max(t_end - t_body_start, 0.025)
+                mbps = (body_len * 8.0) / (dt * 1_000_000.0)
+                return round(min(mbps, 500.0), 1)
+        except Exception:
+            continue
+    return 0.0
+
+
+def compute_quality_score(
+    speed_mbps: float,
+    latency_ms: float,
+    proto: str,
+    net: str,
+    sec: str,
+    is_proxy: bool,
+    is_hosting: bool,
+) -> int:
+    # 1. Real download throughput (0 - 45 pts)
+    speed_pts = min(45.0, max(0.0, speed_mbps * 1.8))
+
+    # 2. Steady-state latency (0 - 25 pts)
+    if latency_ms <= 80:
+        lat_pts = 25.0
+    elif latency_ms >= 1800:
+        lat_pts = 2.0
+    else:
+        lat_pts = max(2.0, 25.0 - ((latency_ms - 80.0) / 1720.0) * 23.0)
+
+    # 3. Anti-censorship protocol suitability for Iran (0 - 20 pts)
+    if proto == "vless" and sec == "reality":
+        proto_pts = 20.0
+    elif proto == "vless" and net in ("xhttp", "grpc") and sec == "tls":
+        proto_pts = 16.0
+    elif proto == "trojan" and sec == "tls":
+        proto_pts = 14.0
+    elif proto == "vless" and sec == "tls":
+        proto_pts = 12.0
+    else:
+        proto_pts = 7.0
+
+    # 4. Exit IP cleanliness (0 - 10 pts)
+    if not is_proxy and not is_hosting:
+        ip_pts = 10.0  # clean residential/ISP IP!
+    elif not is_proxy:
+        ip_pts = 7.5   # clean datacenter VPS IP
+    else:
+        ip_pts = 2.0   # flagged proxy IP
+
+    return int(round(min(100.0, max(1.0, speed_pts + lat_pts + proto_pts + ip_pts))))
 
 
 def find_xray_binary(explicit_path: str | None = None) -> Path | None:
@@ -616,7 +741,7 @@ def _build_batch_xray_config(items: list[tuple[dict, dict]], ports: list[int]) -
                 "listen": "127.0.0.1",
                 "port": port,
                 "protocol": "http",
-                "settings": {"timeout": 10},
+                "settings": {"timeout": 12},
             }
         )
         outbounds.append(ob_copy)
@@ -654,13 +779,15 @@ async def run_xray_batch_test(
     xray_bin: Path,
     candidates: list[dict],
     timeout: float,
+    speedtest_bytes: int,
+    speedtest_timeout: float,
+    min_speed_mbps: float,
 ) -> list[dict]:
     valid_items = []
     for cfg in candidates:
         ob = build_xray_outbound(cfg, "proxy")
         if ob:
             valid_items.append((cfg, ob))
-
     if not valid_items:
         return []
 
@@ -682,55 +809,103 @@ async def run_xray_batch_test(
             stderr=subprocess.STDOUT,
         )
         try:
-            await asyncio.sleep(1.3)
+            await asyncio.sleep(1.2)
             if proc.poll() is not None:
-                err_txt = (proc.stdout.read() or b"").decode("utf-8", errors="ignore")[:400]
+                err_txt = (proc.stdout.read() or b"").decode("utf-8", errors="ignore")[:300]
                 print(f"[!] Xray batch exited early: {err_txt}")
                 return []
 
-            sem = asyncio.Semaphore(50)
+            conn_sem = asyncio.Semaphore(50)
+            bw_sem = asyncio.Semaphore(14)
 
             async def test_one(cfg: dict, ob: dict, port: int):
-                async with sem:
-                    st, ms, _ = await http_proxy_get(port, "http://www.gstatic.com/generate_204", timeout)
-                    if st not in (200, 204) or ms is None:
+                # Stage 2: Double-request connectivity + steady-state RTT
+                async with conn_sem:
+                    st1, ms1, _ = await http_proxy_get(port, "http://www.gstatic.com/generate_204", timeout)
+                    if st1 not in (200, 204) or ms1 is None:
                         return None
-                    st2, _, body = await http_proxy_get(
+                    st2, ms2, _ = await http_proxy_get(port, "http://www.gstatic.com/generate_204", min(timeout, 3.5))
+                    if st2 not in (200, 204) or ms2 is None:
+                        return None
+                    steady_ms = round(min(ms1, ms2), 1)
+
+                # Stage 3: Real download bandwidth test (Mbps)
+                async with bw_sem:
+                    speed_mbps = await measure_bandwidth_mbps(port, speedtest_bytes, speedtest_timeout)
+                if speed_mbps < min_speed_mbps:
+                    return None
+
+                # Stage 4: Exit IP Geo + Cleanliness + ISP check
+                cc = ""
+                exit_ip = ""
+                city = ""
+                isp = ""
+                is_proxy = False
+                is_hosting = True
+
+                async with conn_sem:
+                    st_geo, _, body_geo = await http_proxy_get(
                         port,
-                        "http://ip-api.com/json/?fields=countryCode,query",
+                        "http://ip-api.com/json/?fields=status,countryCode,city,isp,org,proxy,hosting,query",
                         min(timeout, 4.0),
                     )
-                    cc = ""
-                    exit_ip = ""
-                    if st2 == 200 and body:
+                    if st_geo == 200 and body_geo:
                         try:
-                            jstart = body.find("{")
-                            jend = body.rfind("}")
-                            if jstart != -1 and jend != -1:
-                                j = json.loads(body[jstart : jend + 1])
-                                cc = str(j.get("countryCode", "")).strip().upper()
-                                exit_ip = str(j.get("query", "")).strip()
+                            txt = body_geo.decode("utf-8", errors="ignore")
+                            j0, j1 = txt.find("{"), txt.rfind("}")
+                            if j0 != -1 and j1 != -1:
+                                j = json.loads(txt[j0 : j1 + 1])
+                                if j.get("status") == "success":
+                                    cc = str(j.get("countryCode", "")).strip().upper()
+                                    exit_ip = str(j.get("query", "")).strip()
+                                    city = str(j.get("city", "")).strip()
+                                    isp = str(j.get("isp") or j.get("org") or "").strip()
+                                    is_proxy = bool(j.get("proxy", False))
+                                    is_hosting = bool(j.get("hosting", True))
                         except Exception:
                             pass
+
                     if not cc:
-                        st3, _, body3 = await http_proxy_get(port, "http://ipwho.is/", 3.5)
-                        if st3 == 200 and body3:
+                        st_alt, _, body_alt = await http_proxy_get(port, "http://ipwho.is/", 3.5)
+                        if st_alt == 200 and body_alt:
                             try:
-                                jstart = body3.find("{")
-                                jend = body3.rfind("}")
-                                if jstart != -1 and jend != -1:
-                                    j3 = json.loads(body3[jstart : jend + 1])
-                                    cc = str(j3.get("country_code", "")).strip().upper()
-                                    if not exit_ip:
-                                        exit_ip = str(j3.get("ip", "")).strip()
+                                txt = body_alt.decode("utf-8", errors="ignore")
+                                j0, j1 = txt.find("{"), txt.rfind("}")
+                                if j0 != -1 and j1 != -1:
+                                    j = json.loads(txt[j0 : j1 + 1])
+                                    cc = str(j.get("country_code", "")).strip().upper()
+                                    exit_ip = exit_ip or str(j.get("ip", "")).strip()
+                                    city = city or str(j.get("city", "")).strip()
+                                    conn_obj = j.get("connection") or {}
+                                    isp = isp or str(conn_obj.get("isp") or conn_obj.get("org") or "").strip()
                             except Exception:
                                 pass
-                    item = dict(cfg)
-                    item["real_ms"] = ms
-                    item["exit_cc"] = cc or "XX"
-                    item["exit_ip"] = exit_ip
-                    item["xray_outbound"] = ob
-                    return item
+
+                if cc in BLOCKED_EXIT_COUNTRIES:
+                    return None
+
+                quality = compute_quality_score(
+                    speed_mbps=speed_mbps,
+                    latency_ms=steady_ms,
+                    proto=cfg["proto"],
+                    net=cfg["net"],
+                    sec=cfg["sec"],
+                    is_proxy=is_proxy,
+                    is_hosting=is_hosting,
+                )
+
+                item = dict(cfg)
+                item["real_ms"] = steady_ms
+                item["speed_mbps"] = speed_mbps
+                item["quality_score"] = quality
+                item["exit_cc"] = cc or "XX"
+                item["exit_ip"] = exit_ip
+                item["city"] = city
+                item["isp"] = isp[:40]
+                item["clean_ip"] = not is_proxy
+                item["is_residential"] = (not is_proxy) and (not is_hosting)
+                item["xray_outbound"] = ob
+                return item
 
             tasks = [test_one(cfg, ob, port) for (cfg, ob), port in zip(valid_items, ports)]
             results = await asyncio.gather(*tasks)
@@ -742,54 +917,66 @@ async def run_xray_batch_test(
             except Exception:
                 proc.kill()
 
-    working.sort(key=lambda x: x["real_ms"])
+    working.sort(key=lambda x: (-x["quality_score"], -x["speed_mbps"], x["real_ms"]))
     return working
 
 
 async def main_async(args):
     cfg_data = json.loads(SOURCES_FILE.read_text(encoding="utf-8"))
     settings = cfg_data.get("settings", {})
-    max_tcp = args.max_tcp or settings.get("max_tcp_candidates", 900)
-    max_xray = args.max_xray or settings.get("max_xray_candidates", 540)
-    top_count = args.top or settings.get("top_count", 50)
-    top_us_count = args.top_us or settings.get("top_us_count", 15)
-    max_per_country = int(settings.get("max_per_country", 10))
-    tcp_timeout = float(settings.get("tcp_timeout_sec", 2.2))
-    xray_timeout = float(settings.get("xray_timeout_sec", 5.5))
+    max_tcp = args.max_tcp or int(settings.get("max_tcp_candidates", 1100))
+    max_xray = args.max_xray or int(settings.get("max_xray_candidates", 540))
+    top_count = args.top or int(settings.get("top_count", 60))
+    top_us_count = args.top_us or int(settings.get("top_us_count", 18))
+    max_per_country = int(settings.get("max_per_country", 12))
+    tcp_timeout = float(settings.get("tcp_timeout_sec", 2.0))
+    xray_timeout = float(settings.get("xray_timeout_sec", 5.0))
+    speedtest_bytes = int(settings.get("speedtest_bytes", 524288))
+    speedtest_timeout = float(settings.get("speedtest_timeout_sec", 6.5))
+    min_speed_mbps = float(settings.get("min_speed_mbps", 0.4))
 
-    raw_entries: list[tuple[str, int, str]] = []
-    print("[1/4] Fetching configs from live GitHub sources & Telegram channels...")
-    for url in cfg_data.get("github_sources", []):
+    print("[1/4] Fetching configs in parallel from curated GitHub & 15 Telegram channels...")
+
+    async def fetch_gh(url: str) -> list[tuple[str, int, str]]:
         try:
-            body = await asyncio.to_thread(fetch_url, url, 12)
+            body = await asyncio.to_thread(fetch_url, url, 10)
             found = extract_uris_from_text(body)
-            bonus = 25 if ("igareck" in url or "miladtahanian" in url) else 0
+            bonus = 30 if any(k in url for k in ("igareck", "zieng2", "miladtahanian")) else 0
             hint = ""
             if "United_States" in url:
                 hint = "US"
                 bonus += 15
             elif "United_Kingdom" in url:
                 hint = "GB"
-                bonus += 10
-            raw_entries.extend((u, bonus, hint) for u in found)
+                bonus += 12
             short = "/".join(url.split("/")[-2:])
-            print(f"      + {len(found):4d} configs <- {short}")
+            print(f"      + {len(found):4d} <- GH:{short}")
+            return [(u, bonus, hint) for u in found]
         except Exception as e:
-            print(f"      - Failed {url}: {e}")
+            print(f"      - Failed GH {url.split('/')[-1]}: {e}")
+            return []
 
-    for ch in cfg_data.get("telegram_channels", []):
+    async def fetch_tg(ch: str) -> list[tuple[str, int, str]]:
         ch_clean = ch.lstrip("@").strip()
         if not ch_clean:
-            continue
-        tg_url = f"https://t.me/s/{ch_clean}"
+            return []
         try:
-            html = await asyncio.to_thread(fetch_url, tg_url, 10)
+            html = await asyncio.to_thread(fetch_url, f"https://t.me/s/{ch_clean}", 9)
             html = html.replace("&amp;", "&").replace("<br/>", "\n").replace("<br>", "\n")
             found = extract_uris_from_text(html)
-            raw_entries.extend((u, 20, "") for u in found)
-            print(f"      + {len(found):4d} configs <- t.me/s/{ch_clean}")
-        except Exception as e:
-            print(f"      - Skipped t.me/s/{ch_clean}: {e}")
+            # Active Persian/Reality Telegram channels get strong priority boost
+            print(f"      + {len(found):4d} <- TG:@{ch_clean}")
+            return [(u, 32, "") for u in found]
+        except Exception:
+            return []
+
+    fetch_tasks = [fetch_gh(u) for u in cfg_data.get("github_sources", [])] + [
+        fetch_tg(ch) for ch in cfg_data.get("telegram_channels", [])
+    ]
+    fetched_lists = await asyncio.gather(*fetch_tasks)
+    raw_entries: list[tuple[str, int, str]] = []
+    for lst in fetched_lists:
+        raw_entries.extend(lst)
 
     print(f"[2/4] Parsing & deduplicating {len(raw_entries)} raw URIs...")
     seen = set()
@@ -805,7 +992,7 @@ async def main_async(args):
         parsed.append(item)
 
     if not parsed:
-        print("[!] No valid configs collected. Check internet connection.")
+        print("[!] No valid configs collected.")
         sys.exit(1)
 
     us_pool = [c for c in parsed if c["us_hint"]]
@@ -818,16 +1005,13 @@ async def main_async(args):
     uk_pool.sort(key=lambda x: x["score"], reverse=True)
     other_pool.sort(key=lambda x: x["score"], reverse=True)
 
-    us_quota = min(len(us_pool), int(max_tcp * 0.35))
-    uk_quota = min(len(uk_pool), int(max_tcp * 0.15))
+    us_quota = min(len(us_pool), int(max_tcp * 0.34))
+    uk_quota = min(len(uk_pool), int(max_tcp * 0.14))
     rem_quota = max_tcp - us_quota - uk_quota
     tcp_candidates = us_pool[:us_quota] + uk_pool[:uk_quota] + other_pool[:rem_quota]
-    print(
-        f"      Unique valid: {len(parsed)} | Probing {len(tcp_candidates)} "
-        f"(US-hint={us_quota}, UK-hint={uk_quota}, Other={min(len(other_pool), rem_quota)})..."
-    )
+    print(f"      Unique valid: {len(parsed)} | Stage-1 TCP probing {len(tcp_candidates)} candidates...")
 
-    sem = asyncio.Semaphore(160)
+    sem = asyncio.Semaphore(180)
     tcp_results = await asyncio.gather(*(tcp_probe(c, sem, tcp_timeout) for c in tcp_candidates))
     tcp_alive = []
     for c, ms in tcp_results:
@@ -842,52 +1026,59 @@ async def main_async(args):
     xray_bin = find_xray_binary(args.xray)
     if not xray_bin and args.download_xray:
         xray_bin = download_xray_binary()
-
-    final_working: list[dict] = []
-    used_xray = False
-
-    if xray_bin and tcp_alive:
-        used_xray = True
-        alive_us = [c for c in tcp_alive if c["us_hint"]]
-        alive_uk = [c for c in tcp_alive if c["uk_hint"] and not c["us_hint"]]
-        alive_other = [c for c in tcp_alive if not c["us_hint"] and not c["uk_hint"]]
-        q_us = min(len(alive_us), int(max_xray * 0.38))
-        q_uk = min(len(alive_uk), int(max_xray * 0.15))
-        q_other = max_xray - q_us - q_uk
-        batch = alive_us[:q_us] + alive_uk[:q_uk] + alive_other[:q_other]
-
-        seen_hp = set()
-        diverse_batch = []
-        for c in batch:
-            hp = (c["host"], c["port"])
-            if hp not in seen_hp:
-                seen_hp.add(hp)
-                diverse_batch.append(c)
-
-        print(f"[3/4] Running REAL end-to-end Xray proxy test on {len(diverse_batch)} servers ({xray_bin.name})...")
-        for idx in range(0, len(diverse_batch), 60):
-            chunk = diverse_batch[idx : idx + 60]
-            res = await run_xray_batch_test(xray_bin, chunk, xray_timeout)
-            final_working.extend(res)
-            us_now = sum(1 for x in final_working if x.get("exit_cc") == "US")
-            uk_now = sum(1 for x in final_working if x.get("exit_cc") == "GB")
-            print(
-                f"      Batch {idx // 60 + 1}: {len(res)}/{len(chunk)} passed "
-                f"(total={len(final_working)}, US={us_now}, UK={uk_now})"
-            )
-            if len(final_working) >= top_count + 20 and us_now >= 8:
-                break
-        final_working.sort(key=lambda x: x["real_ms"])
-    else:
-        print("[!] Xray binary not found! Use --download-xray to run real end-to-end verification.")
+    if not xray_bin:
+        print("[!] Xray binary not found! Use --download-xray.")
         sys.exit(1)
 
-    # Deduplicate winners by real exit IP (keep fastest per unique exit IP)
-    # Exclude unknown-country or excessively slow outliers when clean servers exist
+    alive_us = [c for c in tcp_alive if c["us_hint"]]
+    alive_uk = [c for c in tcp_alive if c["uk_hint"] and not c["us_hint"]]
+    alive_other = [c for c in tcp_alive if not c["us_hint"] and not c["uk_hint"]]
+    q_us = min(len(alive_us), int(max_xray * 0.36))
+    q_uk = min(len(alive_uk), int(max_xray * 0.14))
+    q_other = max_xray - q_us - q_uk
+    batch = alive_us[:q_us] + alive_uk[:q_uk] + alive_other[:q_other]
+
+    seen_hp = set()
+    diverse_batch = []
+    for c in batch:
+        hp = (c["host"], c["port"])
+        if hp not in seen_hp:
+            seen_hp.add(hp)
+            diverse_batch.append(c)
+
+    print(
+        f"[3/4] Running REAL 4-stage Xray test (2x 204 + 512KB bandwidth + IP cleanliness) "
+        f"on {len(diverse_batch)} servers..."
+    )
+    final_working: list[dict] = []
+    for idx in range(0, len(diverse_batch), 60):
+        chunk = diverse_batch[idx : idx + 60]
+        res = await run_xray_batch_test(
+            xray_bin=xray_bin,
+            candidates=chunk,
+            timeout=xray_timeout,
+            speedtest_bytes=speedtest_bytes,
+            speedtest_timeout=speedtest_timeout,
+            min_speed_mbps=min_speed_mbps,
+        )
+        final_working.extend(res)
+        us_now = sum(1 for x in final_working if x.get("exit_cc") == "US")
+        top_spd = max((x["speed_mbps"] for x in final_working), default=0.0)
+        print(
+            f"      Batch {idx // 60 + 1}: {len(res)}/{len(chunk)} high-speed passed "
+            f"(total={len(final_working)}, US={us_now}, max_speed={top_spd} Mbps)"
+        )
+        if len(final_working) >= top_count + 20 and us_now >= 12:
+            break
+
+    # Sort all winners by composite quality score -> speed -> ping
+    final_working.sort(key=lambda x: (-x["quality_score"], -x["speed_mbps"], x["real_ms"]))
+
+    # Deduplicate by exit IP
     dedup_winners = []
     seen_exit = set()
     for w in final_working:
-        if w["real_ms"] > 4000:
+        if w["real_ms"] > 3500:
             continue
         k = w["exit_ip"] if w.get("exit_ip") else f"{w['host']}:{w['port']}"
         if k in seen_exit:
@@ -895,11 +1086,11 @@ async def main_async(args):
         seen_exit.add(k)
         dedup_winners.append(w)
 
-    known_cc_winners = [w for w in dedup_winners if w.get("exit_cc", "XX") != "XX"]
-    if len(known_cc_winners) >= 12:
-        dedup_winners = known_cc_winners
+    known_cc = [w for w in dedup_winners if w.get("exit_cc", "XX") != "XX"]
+    if len(known_cc) >= 12:
+        dedup_winners = known_cc
 
-    # Country-balanced selection so one country never crowds out US/UK/NL/FR/FI
+    # Country-balanced elite selection
     per_cc_count: dict[str, int] = defaultdict(int)
     balanced: list[dict] = []
     for w in dedup_winners:
@@ -912,7 +1103,6 @@ async def main_async(args):
         if len(balanced) >= top_count:
             break
 
-    # If we still have room, make sure any remaining verified US servers get in
     if len(balanced) < top_count:
         bal_keys = {w.get("exit_ip") or f"{w['host']}:{w['port']}" for w in balanced}
         for w in dedup_winners:
@@ -927,10 +1117,8 @@ async def main_async(args):
     top_us = [w for w in dedup_winners if w.get("exit_cc") == "US"][:top_us_count]
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-
-    # Guard against wiping a good previous servers.json if a transient network glitch yields 0 results
     if not top_all:
-        print("[!] Warning: 0 working servers in this run — preserving previous output files.")
+        print("[!] Warning: 0 passing servers in this run — preserving previous output.")
         sys.exit(0)
 
     def format_links(items: list[dict]) -> list[str]:
@@ -939,7 +1127,9 @@ async def main_async(args):
             cc = item.get("exit_cc", "XX")
             fl, _, _ = country_meta(cc)
             ms = int(round(item["real_ms"]))
-            tag = f"{fl} {cc} | {ms}ms | {item['proto'].upper()}-{item['sec'].upper()} #{idx}"
+            spd = item.get("speed_mbps", 0.0)
+            qsc = item.get("quality_score", 0)
+            tag = f"{fl} {cc} | {spd}Mbps | {ms}ms | Q{qsc} #{idx}"
             out.append(rewrite_remark(item, tag))
         return out
 
@@ -957,7 +1147,6 @@ async def main_async(args):
         encoding="utf-8",
     )
 
-    # Build structured servers.json for Android VPN app
     now_epoch = int(time.time())
     now_utc = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now_epoch))
 
@@ -973,7 +1162,11 @@ async def main_async(args):
         short_hash = hashlib.sha1(w["dedup_key"].encode("utf-8")).hexdigest()[:8]
         srv_id = f"{cc.lower()}-{short_hash}"
         clean_uri = rewrite_remark(w, f"{fl} {name_fa} #{per_cc_idx[cc]}")
-        proto_label = f"{w['proto'].upper()} · {w['sec'].upper()}" if w["sec"] != "none" else f"{w['proto'].upper()} · {w['net'].upper()}"
+        proto_label = (
+            f"{w['proto'].upper()} · {w['sec'].upper()}"
+            if w["sec"] != "none"
+            else f"{w['proto'].upper()} · {w['net'].upper()}"
+        )
         entry = {
             "id": srv_id,
             "name": f"{name_fa} #{per_cc_idx[cc]}",
@@ -982,6 +1175,12 @@ async def main_async(args):
             "country_name_en": name_en,
             "flag": fl,
             "delay_ms": ms,
+            "speed_mbps": w.get("speed_mbps", 0.0),
+            "quality_score": w.get("quality_score", 0),
+            "clean_ip": bool(w.get("clean_ip", True)),
+            "is_residential": bool(w.get("is_residential", False)),
+            "city": w.get("city", ""),
+            "isp": w.get("isp", ""),
             "protocol": w["proto"],
             "network": w["net"],
             "security": w["sec"],
@@ -995,11 +1194,12 @@ async def main_async(args):
         app_servers.append(entry)
         country_groups[cc].append(entry)
 
-    # Order countries: prioritize US first if present, then by fastest server delay
     countries_summary = []
     for cc, srv_list in country_groups.items():
         fl, name_fa, name_en = country_meta(cc)
         best_ms = min(s["delay_ms"] for s in srv_list)
+        best_speed = max(s["speed_mbps"] for s in srv_list)
+        best_quality = max(s["quality_score"] for s in srv_list)
         countries_summary.append(
             {
                 "code": cc,
@@ -1008,16 +1208,18 @@ async def main_async(args):
                 "flag": fl,
                 "count": len(srv_list),
                 "best_delay_ms": best_ms,
+                "best_speed_mbps": best_speed,
+                "best_quality": best_quality,
             }
         )
     priority_order = {"US": 0, "GB": 1, "DE": 2, "NL": 3, "FI": 4, "FR": 5, "CA": 6}
-    countries_summary.sort(key=lambda c: (priority_order.get(c["code"], 99), c["best_delay_ms"]))
+    countries_summary.sort(key=lambda c: (priority_order.get(c["code"], 99), -c["best_quality"], c["best_delay_ms"]))
 
     servers_payload = {
-        "version": 1,
+        "version": 2,
         "updated_utc": now_utc,
         "updated_epoch": now_epoch,
-        "verified_with_xray": used_xray,
+        "verified_with_xray": True,
         "total_servers": len(app_servers),
         "countries": countries_summary,
         "servers": app_servers,
@@ -1029,7 +1231,7 @@ async def main_async(args):
 
     report = {
         "updated_utc": now_utc,
-        "verified_with_xray": used_xray,
+        "verified_with_xray": True,
         "total_collected": len(parsed),
         "working_unique_ips": len(dedup_winners),
         "saved_all": len(app_servers),
@@ -1039,13 +1241,16 @@ async def main_async(args):
     (OUTPUT_DIR / "report.json").write_text(json.dumps(report, indent=2, ensure_ascii=False), encoding="utf-8")
 
     print("\n[4/4] Done!")
-    print(f"      Saved {len(app_servers)} verified servers across {len(countries_summary)} countries -> output/servers.json")
+    print(f"      Saved {len(app_servers)} elite speed-verified servers across {len(countries_summary)} countries!")
     for c in countries_summary:
-        print(f"        {c['code']:3s}  {c['name_en']:16s}  count={c['count']:2d}  best={c['best_delay_ms']:4d}ms")
+        print(
+            f"        {c['code']:3s}  {c['name_en']:16s}  count={c['count']:2d}  "
+            f"max={c['best_speed_mbps']:5.1f}Mbps  best={c['best_delay_ms']:4d}ms  Q={c['best_quality']}"
+        )
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Gapic VPN Backend Picker")
+    parser = argparse.ArgumentParser(description="Gapic VPN Pro 4-Stage Backend Picker")
     parser.add_argument("--top", type=int, default=None)
     parser.add_argument("--top-us", type=int, default=None)
     parser.add_argument("--max-tcp", type=int, default=None)

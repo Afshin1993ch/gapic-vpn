@@ -25,7 +25,9 @@ data class CountrySummary(
     @SerializedName("name_en") val nameEn: String = "Other",
     @SerializedName("flag") val flag: String = "🌐",
     @SerializedName("count") val count: Int = 0,
-    @SerializedName("best_delay_ms") val bestDelayMs: Int = 0
+    @SerializedName("best_delay_ms") val bestDelayMs: Int = 0,
+    @SerializedName("best_speed_mbps") val bestSpeedMbps: Double = 0.0,
+    @SerializedName("best_quality") val bestQuality: Int = 0
 )
 
 data class ServerItem(
@@ -36,6 +38,12 @@ data class ServerItem(
     @SerializedName("country_name_en") val countryNameEn: String = "Other",
     @SerializedName("flag") val flag: String = "🌐",
     @SerializedName("delay_ms") val delayMs: Int = 0,
+    @SerializedName("speed_mbps") val speedMbps: Double = 0.0,
+    @SerializedName("quality_score") val qualityScore: Int = 0,
+    @SerializedName("clean_ip") val cleanIp: Boolean = true,
+    @SerializedName("is_residential") val isResidential: Boolean = false,
+    @SerializedName("city") val city: String = "",
+    @SerializedName("isp") val isp: String = "",
     @SerializedName("protocol") val protocol: String = "vless",
     @SerializedName("network") val network: String = "tcp",
     @SerializedName("security") val security: String = "reality",

@@ -124,7 +124,7 @@ class MainActivity : ComponentActivity() {
         ActivityResultContracts.StartActivityForResult()
     ) { result ->
         if (result.resultCode == Activity.RESULT_OK) {
-            VpnTunnelService.startConnect(this, pendingCountryCode, pendingSpecificServer)
+            VpnTunnelService.startConnect(this, pendingCountryCode, pendingSpecificServer, pendingExcludeServerId)
         } else {
             VpnStateHolder.setDisconnected("برای اتصال VPN باید مجوز سیستم را تایید کنید.")
         }
@@ -143,8 +143,8 @@ class MainActivity : ComponentActivity() {
             GapicVpnTheme {
                 CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Rtl) {
                     GapicVpnScreen(
-                        onConnectRequested = { countryCode, specificServer ->
-                            initiateConnection(countryCode, specificServer)
+                        onConnectRequested = { countryCode, specificServer, excludeId ->
+                            initiateConnection(countryCode, specificServer, excludeId)
                         },
                         onDisconnectRequested = {
                             VpnTunnelService.stopConnect(this)
@@ -167,21 +167,28 @@ class MainActivity : ComponentActivity() {
         }
     }
 
-    private fun initiateConnection(countryCode: String, specificServer: ServerItem?) {
+    private var pendingExcludeServerId: String? = null
+
+    private fun initiateConnection(
+        countryCode: String,
+        specificServer: ServerItem?,
+        excludeServerId: String? = null
+    ) {
         pendingCountryCode = countryCode
         pendingSpecificServer = specificServer
+        pendingExcludeServerId = excludeServerId
         val prepIntent = VpnService.prepare(this)
         if (prepIntent != null) {
             vpnPermissionLauncher.launch(prepIntent)
         } else {
-            VpnTunnelService.startConnect(this, countryCode, specificServer)
+            VpnTunnelService.startConnect(this, countryCode, specificServer, excludeServerId)
         }
     }
 }
 
 @Composable
 private fun GapicVpnScreen(
-    onConnectRequested: (countryCode: String, specificServer: ServerItem?) -> Unit,
+    onConnectRequested: (countryCode: String, specificServer: ServerItem?, excludeId: String?) -> Unit,
     onDisconnectRequested: () -> Unit
 ) {
     val context = LocalContext.current
@@ -201,9 +208,13 @@ private fun GapicVpnScreen(
     var showSettingsDialog by remember { mutableStateOf(false) }
     var elapsedSeconds by remember { mutableLongStateOf(0L) }
 
-    // Silently refresh server list on startup (bundled seed servers already show instantly!)
+    // Live foreground auto-refresh every N minutes (default 5 min) while app is open
     LaunchedEffect(Unit) {
-        ServerRepository.refreshServers()
+        while (true) {
+            ServerRepository.refreshServers()
+            val mins = ServerRepository.getRefreshIntervalMinutes().coerceAtLeast(5L)
+            delay(mins * 60_000L)
+        }
     }
 
     // Live connection timer
@@ -263,9 +274,12 @@ private fun GapicVpnScreen(
                     selectedCountryLabel = resolveSelectionLabel(selectedCountry, countries, personalServers),
                     onPowerClick = {
                         when (vpnState.status) {
-                            ConnectionStatus.DISCONNECTED -> onConnectRequested(selectedCountry, null)
+                            ConnectionStatus.DISCONNECTED -> onConnectRequested(selectedCountry, null, null)
                             ConnectionStatus.CONNECTING, ConnectionStatus.CONNECTED -> onDisconnectRequested()
                         }
+                    },
+                    onSwitchFasterClick = {
+                        onConnectRequested(selectedCountry, null, vpnState.activeServer?.id)
                     }
                 )
             }
@@ -294,7 +308,7 @@ private fun GapicVpnScreen(
                     onClick = {
                         ServerRepository.setSelectedCountry("AUTO")
                         if (vpnState.status == ConnectionStatus.CONNECTED) {
-                            onConnectRequested("AUTO", null)
+                            onConnectRequested("AUTO", null, null)
                         }
                     }
                 )
@@ -311,7 +325,7 @@ private fun GapicVpnScreen(
                         server = srv,
                         isActive = vpnState.activeServer?.id == srv.id && vpnState.status == ConnectionStatus.CONNECTED,
                         measuredPing = ping,
-                        onConnect = { onConnectRequested("CUSTOM", srv) },
+                        onConnect = { onConnectRequested("CUSTOM", srv, null) },
                         onDelete = { ServerRepository.removePersonalServer(srv.id) }
                     )
                 }
@@ -365,7 +379,7 @@ private fun GapicVpnScreen(
                         onSelectCountry = {
                             ServerRepository.setSelectedCountry(country.code)
                             if (vpnState.status == ConnectionStatus.CONNECTED) {
-                                onConnectRequested(country.code, null)
+                                onConnectRequested(country.code, null, null)
                             }
                         },
                         onToggleExpand = {
@@ -373,7 +387,7 @@ private fun GapicVpnScreen(
                         },
                         onSelectSpecificServer = { srv ->
                             ServerRepository.setSelectedCountry(country.code)
-                            onConnectRequested(country.code, srv)
+                            onConnectRequested(country.code, srv, null)
                         }
                     )
                 }
@@ -383,7 +397,7 @@ private fun GapicVpnScreen(
             item {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "سرورهای عمومی هر ۳۰ دقیقه خودکار تست و به‌روزرسانی می‌شوند. برای کارهای بانکی/صرافی از سرور شخصی خود استفاده کنید.",
+                    text = "سرورهای عمومی هر چند دقیقه با تست سرعت (Mbps)، پینگ و تمیزی آی‌پی به‌روزرسانی می‌شوند. برای کارهای بانکی/صرافی از سرور شخصی خود استفاده کنید.",
                     color = TextSecondary.copy(alpha = 0.7f),
                     fontSize = 11.sp,
                     lineHeight = 18.sp,
@@ -520,7 +534,8 @@ private fun HeroConnectCard(
     uplinkBps: Long,
     downlinkBps: Long,
     selectedCountryLabel: String,
-    onPowerClick: () -> Unit
+    onPowerClick: () -> Unit,
+    onSwitchFasterClick: () -> Unit
 ) {
     val ringColor by animateColorAsState(
         targetValue = when (vpnStatus) {
@@ -660,6 +675,27 @@ private fun HeroConnectCard(
                         label = "پینگ",
                         value = activeRealPingMs?.let { "${it}ms" } ?: "فعال",
                         color = AccentAmber
+                    )
+                }
+                Spacer(modifier = Modifier.height(10.dp))
+                OutlinedButton(
+                    onClick = onSwitchFasterClick,
+                    border = BorderStroke(1.dp, AccentEmerald.copy(alpha = 0.55f)),
+                    shape = RoundedCornerShape(12.dp),
+                    contentPadding = PaddingValues(horizontal = 14.dp, vertical = 6.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Rounded.Bolt,
+                        contentDescription = null,
+                        tint = AccentEmerald,
+                        modifier = Modifier.size(16.dp)
+                    )
+                    Spacer(modifier = Modifier.width(6.dp))
+                    Text(
+                        text = "تعویض به سرور سریع‌تر بعدی",
+                        color = TextPrimary,
+                        fontSize = 12.sp,
+                        fontWeight = FontWeight.Medium
                     )
                 }
             }
@@ -831,8 +867,13 @@ private fun CountryAccordionCard(
                             fontSize = 12.sp
                         )
                     }
+                    val speedHint = if (country.bestSpeedMbps > 0.0) {
+                        " · تا ${String.format(Locale.US, "%.0f", country.bestSpeedMbps)} Mbps"
+                    } else {
+                        ""
+                    }
                     Text(
-                        text = "${country.count} سرور تست‌شده",
+                        text = "${country.count} سرور تست‌شده$speedHint",
                         color = TextSecondary,
                         fontSize = 12.sp
                     )
@@ -895,7 +936,19 @@ private fun CountryAccordionCard(
                                     fontWeight = FontWeight.Medium
                                 )
                                 Text(
-                                    text = srv.protoLabel,
+                                    text = buildString {
+                                        append(srv.protoLabel)
+                                        if (srv.speedMbps > 0.0) {
+                                            append(" · ⚡ ")
+                                            append(String.format(Locale.US, "%.1f", srv.speedMbps))
+                                            append(" Mbps")
+                                        }
+                                        if (srv.isResidential) {
+                                            append(" · آی‌پی مسکونی")
+                                        } else if (srv.cleanIp) {
+                                            append(" · تمیز")
+                                        }
+                                    },
                                     color = TextSecondary,
                                     fontSize = 11.sp
                                 )
@@ -1138,7 +1191,7 @@ private fun SettingsDialog(
                     fontWeight = FontWeight.SemiBold
                 )
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    listOf(15L to "۱۵ دقیقه", 30L to "۳۰ دقیقه", 60L to "۶۰ دقیقه").forEach { (mins, label) ->
+                    listOf(5L to "۵ دقیقه", 15L to "۱۵ دقیقه", 30L to "۳۰ دقیقه").forEach { (mins, label) ->
                         FilterChip(
                             selected = selectedInterval == mins,
                             onClick = { selectedInterval = mins },

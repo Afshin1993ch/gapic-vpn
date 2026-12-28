@@ -32,10 +32,13 @@ jobs:
       - name: Bundle latest verified servers.json as offline seed asset
         run: |
           mkdir -p android/app/src/main/assets
-          if [ -f output/servers.json ]; then
+          if curl -fsSL "https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/data/output/servers.json" -o android/app/src/main/assets/servers_seed.json; then
+            echo "Bundled live servers.json from 'data' branch"
+          elif [ -f output/servers.json ]; then
             cp output/servers.json android/app/src/main/assets/servers_seed.json
-            ls -lh android/app/src/main/assets/servers_seed.json
+            echo "Bundled fallback output/servers.json from main"
           fi
+          ls -lh android/app/src/main/assets/servers_seed.json || true
 
       - name: Download official AndroidLibXrayLite v26.12.22 (libv2ray.aar)
         run: |
@@ -66,9 +69,8 @@ jobs:
           KEY_ALIAS: ${{ secrets.KEY_ALIAS || 'gapicvpn' }}
           KEY_PASSWORD: ${{ secrets.KEY_PASSWORD || 'gapicvpn1234' }}
         run: |
-          BRANCH="${GITHUB_REF_NAME:-main}"
-          SERVERS_URL="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/${BRANCH}/output/servers.json"
-          FALLBACK_URL="https://cdn.jsdelivr.net/gh/${GITHUB_REPOSITORY}@${BRANCH}/output/servers.json"
+          SERVERS_URL="https://raw.githubusercontent.com/${GITHUB_REPOSITORY}/data/output/servers.json"
+          FALLBACK_URL="https://cdn.jsdelivr.net/gh/${GITHUB_REPOSITORY}@data/output/servers.json"
           echo "Baking SERVERS_URL=${SERVERS_URL}"
           gradle assembleRelease --no-daemon \
             -PSERVERS_URL="${SERVERS_URL}" \

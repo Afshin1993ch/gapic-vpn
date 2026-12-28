@@ -1,25 +1,47 @@
 {
   "github_sources": [
     "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/Vless-Reality-White-Lists-Rus-Mobile.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/WHITE-SNI-RU-all.txt",
+    "https://raw.githubusercontent.com/igareck/vpn-configs-for-russia/refs/heads/main/BLACK_VLESS_RUS.txt",
+    "https://raw.githubusercontent.com/zieng2/wl/main/vless_universal.txt",
     "https://raw.githubusercontent.com/miladtahanian/V2RayCFGDumper/refs/heads/main/sub.txt",
     "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/United_States.txt",
     "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/United_Kingdom.txt",
     "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/Germany.txt",
+    "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/Finland.txt",
+    "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Countries/France.txt",
     "https://raw.githubusercontent.com/barry-far/V2ray-config/main/Splitted-By-Protocol/vless.txt",
     "https://raw.githubusercontent.com/barry-far/V2ray-config/main/Splitted-By-Protocol/trojan.txt",
     "https://raw.githubusercontent.com/SoliSpirit/v2ray-configs/main/Protocols/vless.txt",
     "https://raw.githubusercontent.com/Au1rxx/free-vpn-subscriptions/main/output/v2ray-base64.txt"
   ],
   "telegram_channels": [
-    "DirectVPN"
+    "Outline_Vpn",
+    "meli_proxyy",
+    "v2rayngvpn",
+    "V2ray_Alpha",
+    "v2rayNG_Matsuri",
+    "v2ray_configs_pool",
+    "V2rayNG_Fast",
+    "v2ray_free_conf",
+    "proxy_kafee",
+    "ConfigsHUB",
+    "v2ray_swhil",
+    "FreeV2rays",
+    "DirectVPN",
+    "PrivateVPNs",
+    "VlessConfig"
   ],
   "settings": {
-    "max_tcp_candidates": 900,
+    "max_tcp_candidates": 1100,
     "max_xray_candidates": 540,
-    "top_count": 50,
-    "top_us_count": 15,
-    "max_per_country": 10,
-    "tcp_timeout_sec": 2.2,
-    "xray_timeout_sec": 5.5
+    "top_count": 60,
+    "top_us_count": 18,
+    "max_per_country": 12,
+    "tcp_timeout_sec": 2.0,
+    "xray_timeout_sec": 5.0,
+    "speedtest_bytes": 393216,
+    "speedtest_timeout_sec": 6.0,
+    "min_speed_mbps": 0.4
   }
 }

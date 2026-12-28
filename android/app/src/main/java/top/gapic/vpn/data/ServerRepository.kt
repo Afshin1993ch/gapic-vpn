@@ -84,12 +84,13 @@ object ServerRepository {
     }
 
     fun getRefreshIntervalMinutes(): Long {
-        return prefs.getLong(KEY_INTERVAL_MIN, 30L).coerceIn(15L, 120L)
+        return prefs.getLong(KEY_INTERVAL_MIN, 5L).coerceIn(5L, 60L)
     }
 
     fun setRefreshIntervalMinutes(minutes: Long) {
-        prefs.edit().putLong(KEY_INTERVAL_MIN, minutes.coerceIn(15L, 120L)).apply()
-        ServerSyncWorker.schedule(appContext, minutes.coerceIn(15L, 120L))
+        val safe = minutes.coerceIn(5L, 60L)
+        prefs.edit().putLong(KEY_INTERVAL_MIN, safe).apply()
+        ServerSyncWorker.schedule(appContext, safe.coerceAtLeast(15L))
     }
 
     fun setSelectedCountry(code: String) {
@@ -163,22 +164,26 @@ object ServerRepository {
         prefs.edit().putString(KEY_PERSONAL_SERVERS, gson.toJson(updated)).apply()
     }
 
-    fun getCandidatesForSelection(selectionCode: String): List<ServerItem> {
+    fun getCandidatesForSelection(selectionCode: String, excludeServerId: String? = null): List<ServerItem> {
         val all = _payload.value?.servers.orEmpty()
         val pings = _localPings.value
         val base = when (selectionCode) {
             "AUTO" -> all
             "CUSTOM" -> _personalServers.value
             else -> all.filter { it.countryCode.equals(selectionCode, ignoreCase = true) }
+        }.let { list ->
+            if (excludeServerId != null && list.size > 1) list.filterNot { it.id == excludeServerId } else list
         }
         return base.sortedWith(
-            compareBy<ServerItem> { srv ->
+            compareByDescending<ServerItem> { srv ->
                 val p = pings[srv.id]
-                when {
-                    p != null && p > 0 -> p
-                    p != null && p < 0 -> 999999L
-                    else -> (srv.delayMs.takeIf { it > 0 } ?: 5000).toLong() + 10000L
+                val localReachBonus = when {
+                    p != null && p > 0 -> 1000.0 - (p.coerceAtMost(2000L) / 4.0)
+                    p != null && p < 0 -> -5000.0
+                    else -> 0.0
                 }
+                val backendScore = srv.qualityScore.toDouble() * 3.0 + srv.speedMbps.coerceAtMost(100.0) * 1.5
+                localReachBonus + backendScore
             }
         )
     }
@@ -278,6 +283,10 @@ object ServerRepository {
                 list.add("https://cdn.jsdelivr.net/gh/$user/$repo@$branch/$path")
                 list.add("https://fastly.jsdelivr.net/gh/$user/$repo@$branch/$path")
                 list.add("https://gcore.jsdelivr.net/gh/$user/$repo@$branch/$path")
+                if (branch != "main") {
+                    list.add("https://raw.githubusercontent.com/$user/$repo/main/$path")
+                    list.add("https://cdn.jsdelivr.net/gh/$user/$repo@main/$path")
+                }
             }
         }
         return list.distinct()
@@ -348,6 +357,14 @@ object ServerRepository {
                 }
             }.awaitAll()
         }
-        results.filter { it.second > 0L }.minByOrNull { it.second }
+        // Pick best server balancing low real Iran ping + high backend speed/quality
+        results
+            .filter { it.second > 0L }
+            .maxByOrNull { (srv, pingMs) ->
+                val pingScore = (2000.0 - pingMs.coerceAtMost(2000L)) / 20.0
+                val bwScore = srv.speedMbps.coerceAtMost(80.0) * 1.4
+                val qScore = srv.qualityScore.toDouble()
+                pingScore + bwScore + qScore
+            }
     }
 }
