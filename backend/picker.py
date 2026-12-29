@@ -230,14 +230,18 @@ def parse_vless(uri: str, source_hint: str = "") -> dict | None:
             score += 10
         if port == 443:
             score += 5
-        # Boost Iran-friendly clean SNIs and CDN-fronted IPs (Cloudflare/Fastly)
-        sni_val = (q.get("sni") or q.get("host") or "").lower()
+        # Reject Russian-whitelist / DCI-throttled SNIs that stall to <0.1 Mbps in Iran
+        sni_val = (q.get("sni") or q.get("host") or "").lower().strip()
+        if sni_val.endswith(".ru") or ".ru." in sni_val or any(
+            bad in sni_val for bad in ("yandex", "vk.com", "mail.ru", "ozon", "sber", "gosuslugi", "fuck.rkn")
+        ):
+            return None
         if any(d in sni_val for d in ("apple.com", "microsoft.com", "google.com", "cloudflare.com", "samsung.com", "yahoo.com", "mozilla.org", "github.com", "amazon.com")):
-            score += 10
+            score += 14
         if host.startswith(("104.", "172.64.", "172.65.", "172.66.", "172.67.", "162.159.", "188.114.")):
-            score += 18  # Cloudflare anycast IP — very rarely IP-blocked in Iran
-        if not q.get("flow"):
-            score += 8  # Non-Vision configs also support ultra-fast Turbo Bridge chaining!
+            score += 16  # Cloudflare anycast IP — very rarely IP-blocked in Iran
+        if q.get("flow", "").strip() == "xtls-rprx-vision":
+            score += 14  # Proven multi-Mbps throughput directly on Iran DCI ISP!
         us_hint, uk_hint = _detect_hints(remark, source_hint)
 
         return {
@@ -978,9 +982,10 @@ async def main_async(args):
             html = await asyncio.to_thread(fetch_url, f"https://t.me/s/{ch_clean}", 9)
             html = html.replace("&amp;", "&").replace("<br/>", "\n").replace("<br>", "\n")
             found = extract_uris_from_text(html)
-            # Active Persian Telegram channels post Iran-tested working IPs — strong priority boost
-            print(f"      + {len(found):4d} <- TG:@{ch_clean}")
-            return [(u, 45, "") for u in found]
+            # Take newest posts (bottom of t.me/s/ page) first with strong Iran-freshness boost!
+            newest = list(reversed(found[-50:]))
+            print(f"      + {len(newest):4d} <- TG:@{ch_clean}")
+            return [(u, 72 - min(idx // 3, 18), "") for idx, u in enumerate(newest)]
         except Exception:
             return []
 

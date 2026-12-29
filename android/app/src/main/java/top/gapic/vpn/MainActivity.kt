@@ -535,7 +535,7 @@ private fun GapicVpnScreen(
             item {
                 Spacer(modifier = Modifier.height(4.dp))
                 Text(
-                    text = "گپیک VPN نسخه حرفه‌ای ۳.۰ · برای تغییر تنظیمات پس از ذخیره، یک‌بار اتصال را قطع و وصل کنید.",
+                    text = "گپیک VPN نسخه حرفه‌ای ۳.۱ · مجهز به تست سرعت واقعی ایران (ضد سرورهای کند) + پل توربو.",
                     color = TextSecondary.copy(alpha = 0.7f),
                     fontSize = 11.sp,
                     lineHeight = 18.sp,
@@ -684,14 +684,17 @@ private fun PersonalSubscriptionQuotaCard(
                     Text(
                         text = "مصرف‌شده: ${formatBytes(subInfo.usedBytes)} از ${formatBytes(subInfo.totalBytes)}",
                         color = TextPrimary,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.SemiBold
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
                     )
                     Text(
-                        text = "باقی‌مانده: ${formatBytes(subInfo.remainingBytes)}",
+                        text = "مانده: ${formatBytes(subInfo.remainingBytes)}",
                         color = barColor,
-                        fontSize = 12.sp,
-                        fontWeight = FontWeight.Bold
+                        fontSize = 11.sp,
+                        fontWeight = FontWeight.Bold,
+                        maxLines = 1
                     )
                 }
 

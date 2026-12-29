@@ -42,6 +42,7 @@ import java.net.Proxy
 import java.net.Socket
 import java.security.SecureRandom
 import java.security.cert.X509Certificate
+import java.util.Locale
 import java.util.concurrent.TimeUnit
 import javax.net.ssl.SSLContext
 import javax.net.ssl.TrustManager
@@ -845,13 +846,43 @@ object ServerRepository {
         }
     }
 
+    /**
+     * Measures real 128 KB payload download duration (ms) via Libv2ray (which performs 2x io.Copy of body).
+     * Eliminates Iran DPI "fake-ping" traps (servers with 350ms ping on 0-byte 204 that stall at 0.10 Mbps on real data!).
+     */
+    private suspend fun measureRealPayloadMs(
+        server: ServerItem,
+        payloadBytes: Int = 131072,
+        timeoutMs: Long = 5500L
+    ): Long = withContext(Dispatchers.IO) {
+        try {
+            XrayCoreEnv.ensureInit(appContext)
+            val resolvedIps = XrayConfigBuilder.resolveHostIps(server.host)
+            val probeJson = XrayConfigBuilder.buildDelayProbeConfig(server, resolvedIps, null, emptyList())
+            val ms = withTimeoutOrNull(timeoutMs) {
+                Libv2ray.measureOutboundDelay(probeJson, "http://speed.cloudflare.com/__down?bytes=$payloadBytes")
+            } ?: -1L
+            if (ms > 0L) {
+                val approxMbps = (payloadBytes * 8.0) / (ms / 1000.0) / 1_000_000.0
+                Log.i("GapicVPN", "RealSpeed OK [DIRECT]: ${server.countryCode} ${server.name} = ${ms}ms (~${String.format(Locale.US, "%.2f", approxMbps)} Mbps)")
+                ms
+            } else {
+                Log.w("GapicVPN", "RealSpeed STALLED [DIRECT]: ${server.countryCode} ${server.name}")
+                -1L
+            }
+        } catch (_: Exception) {
+            -1L
+        }
+    }
+
     suspend fun findFastestWorkingServer(
         candidates: List<ServerItem>,
-        maxCandidates: Int = 12
+        maxCandidates: Int = 14
     ): Pair<ServerItem, Long>? = withContext(Dispatchers.IO) {
         if (candidates.isEmpty()) return@withContext null
 
-        val probePool = if (isTurboBridgeActive() && candidates.none { it.isPersonal }) {
+        val usingTurbo = isTurboBridgeActive() && candidates.none { it.isPersonal }
+        val probePool = if (usingTurbo) {
             candidates.filter { pickCompatibleBridge(it) != null }.take(maxCandidates)
         } else {
             val tcpOpen = scanTcpReachableServers(candidates)
@@ -863,25 +894,48 @@ object ServerRepository {
         }
 
         val sem = Semaphore(4)
-        val results = coroutineScope {
+        val alive = coroutineScope {
             probePool.map { srv ->
                 async {
                     sem.withPermit {
-                        val ms = measureRealPing(srv, 6000L, useBridgeIfEnabled = true)
+                        val ms = measureRealPing(srv, 5500L, useBridgeIfEnabled = true)
                         srv to ms
                     }
                 }
             }.awaitAll()
+        }.filter { it.second > 0L }
+
+        if (alive.isEmpty()) return@withContext null
+
+        // In 100% Free Direct Mode (no Turbo Bridge / after VIP servers expire):
+        // Verify top 5 ping-alive servers with a real 128 KB payload download (max 2 concurrent so ADSL never chokes!)
+        // so the phone NEVER picks a 0.10 Mbps DPI-throttled fake-ping server!
+        if (!usingTurbo && candidates.none { it.isPersonal }) {
+            val topAlive = alive.sortedBy { it.second }.take(5)
+            val bwSem = Semaphore(2)
+            val speedChecked = coroutineScope {
+                topAlive.map { (srv, pingMs) ->
+                    async {
+                        bwSem.withPermit {
+                            val dlMs = measureRealPayloadMs(srv, payloadBytes = 131072, timeoutMs = 5500L)
+                            Triple(srv, pingMs, dlMs)
+                        }
+                    }
+                }.awaitAll()
+            }
+            val fastPass = speedChecked.filter { it.third > 0L }
+            if (fastPass.isNotEmpty()) {
+                val winner = fastPass.minByOrNull { it.third }!!
+                return@withContext winner.first to winner.second
+            }
         }
 
-        results
-            .filter { it.second > 0L }
-            .maxByOrNull { (srv, pingMs) ->
-                val pingScore = (2000.0 - pingMs.coerceAtMost(2000L)) / 18.0
-                val bwScore = srv.speedMbps.coerceAtMost(80.0) * 1.4
-                val qScore = srv.qualityScore.toDouble()
-                val fastBridgeBonus = if (isTurboBridgeActive() && pickCompatibleBridge(srv)?.network == "tcp") 150.0 else 0.0
-                pingScore + bwScore + qScore + fastBridgeBonus
-            }
+        alive.maxByOrNull { (srv, pingMs) ->
+            val pingScore = (2000.0 - pingMs.coerceAtMost(2000L)) / 18.0
+            val bwScore = srv.speedMbps.coerceAtMost(80.0) * 1.4
+            val qScore = srv.qualityScore.toDouble()
+            val fastBridgeBonus = if (usingTurbo && pickCompatibleBridge(srv)?.network == "tcp") 150.0 else 0.0
+            pingScore + bwScore + qScore + fastBridgeBonus
+        }
     }
 }
