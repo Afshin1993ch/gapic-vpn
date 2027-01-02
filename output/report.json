@@ -1,0 +1,180 @@
+{
+  "updated_utc": "2027-01-02T09:29:23Z",
+  "verified_with_xray": true,
+  "total_collected": 4062,
+  "working_unique_ips": 116,
+  "saved_all": 100,
+  "saved_us": 26,
+  "countries": [
+    {
+      "code": "US",
+      "name_fa": "آمریکا",
+      "name_en": "United States",
+      "flag": "🇺🇸",
+      "count": 61,
+      "best_delay_ms": 28,
+      "best_speed_mbps": 125.8,
+      "best_quality": 100
+    },
+    {
+      "code": "GB",
+      "name_fa": "انگلیس",
+      "name_en": "United Kingdom",
+      "flag": "🇬🇧",
+      "count": 2,
+      "best_delay_ms": 279,
+      "best_speed_mbps": 9.9,
+      "best_quality": 64
+    },
+    {
+      "code": "DE",
+      "name_fa": "آلمان",
+      "name_en": "Germany",
+      "flag": "🇩🇪",
+      "count": 13,
+      "best_delay_ms": 274,
+      "best_speed_mbps": 8.9,
+      "best_quality": 67
+    },
+    {
+      "code": "NL",
+      "name_fa": "هلند",
+      "name_en": "Netherlands",
+      "flag": "🇳🇱",
+      "count": 4,
+      "best_delay_ms": 280,
+      "best_speed_mbps": 8.6,
+      "best_quality": 68
+    },
+    {
+      "code": "FR",
+      "name_fa": "فرانسه",
+      "name_en": "France",
+      "flag": "🇫🇷",
+      "count": 2,
+      "best_delay_ms": 294,
+      "best_speed_mbps": 8.0,
+      "best_quality": 59
+    },
+    {
+      "code": "ES",
+      "name_fa": "اسپانیا",
+      "name_en": "Spain",
+      "flag": "🇪🇸",
+      "count": 1,
+      "best_delay_ms": 333,
+      "best_speed_mbps": 6.7,
+      "best_quality": 64
+    },
+    {
+      "code": "LV",
+      "name_fa": "لتونی",
+      "name_en": "Latvia",
+      "flag": "🇱🇻",
+      "count": 1,
+      "best_delay_ms": 393,
+      "best_speed_mbps": 6.3,
+      "best_quality": 62
+    },
+    {
+      "code": "GR",
+      "name_fa": "یونان",
+      "name_en": "Greece",
+      "flag": "🇬🇷",
+      "count": 1,
+      "best_delay_ms": 409,
+      "best_speed_mbps": 5.8,
+      "best_quality": 59
+    },
+    {
+      "code": "PL",
+      "name_fa": "لهستان",
+      "name_en": "Poland",
+      "flag": "🇵🇱",
+      "count": 1,
+      "best_delay_ms": 358,
+      "best_speed_mbps": 7.1,
+      "best_quality": 56
+    },
+    {
+      "code": "JP",
+      "name_fa": "ژاپن",
+      "name_en": "Japan",
+      "flag": "🇯🇵",
+      "count": 2,
+      "best_delay_ms": 472,
+      "best_speed_mbps": 4.9,
+      "best_quality": 56
+    },
+    {
+      "code": "SE",
+      "name_fa": "سوئد",
+      "name_en": "Sweden",
+      "flag": "🇸🇪",
+      "count": 6,
+      "best_delay_ms": 322,
+      "best_speed_mbps": 6.8,
+      "best_quality": 55
+    },
+    {
+      "code": "CL",
+      "name_fa": "CL",
+      "name_en": "CL",
+      "flag": "🇨🇱",
+      "count": 1,
+      "best_delay_ms": 359,
+      "best_speed_mbps": 5.8,
+      "best_quality": 54
+    },
+    {
+      "code": "HK",
+      "name_fa": "هنگ‌کنگ",
+      "name_en": "Hong Kong",
+      "flag": "🇭🇰",
+      "count": 1,
+      "best_delay_ms": 619,
+      "best_speed_mbps": 3.2,
+      "best_quality": 54
+    },
+    {
+      "code": "EE",
+      "name_fa": "استونی",
+      "name_en": "Estonia",
+      "flag": "🇪🇪",
+      "count": 1,
+      "best_delay_ms": 371,
+      "best_speed_mbps": 4.7,
+      "best_quality": 53
+    },
+    {
+      "code": "BE",
+      "name_fa": "بلژیک",
+      "name_en": "Belgium",
+      "flag": "🇧🇪",
+      "count": 1,
+      "best_delay_ms": 385,
+      "best_speed_mbps": 7.0,
+      "best_quality": 50
+    },
+    {
+      "code": "PH",
+      "name_fa": "PH",
+      "name_en": "PH",
+      "flag": "🇵🇭",
+      "count": 1,
+      "best_delay_ms": 1066,
+      "best_speed_mbps": 2.6,
+      "best_quality": 47
+    },
+    {
+      "code": "SG",
+      "name_fa": "سنگاپور",
+      "name_en": "Singapore",
+      "flag": "🇸🇬",
+      "count": 1,
+      "best_delay_ms": 1059,
+      "best_speed_mbps": 5.0,
+      "best_quality": 40
+    }
+  ]
+}
